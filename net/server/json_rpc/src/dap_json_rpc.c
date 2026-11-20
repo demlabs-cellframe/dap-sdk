@@ -126,6 +126,20 @@ static void s_rpc_service_reply_error(dap_http_simple_t *a_http_simple,
     }
 }
 
+// The end client's address as reported by the reverse proxy in front of this node.
+// X-Forwarded-For carries the chain ("client, proxy1, proxy2"), X-Real-IP a single
+// address; the rate limiter takes the leftmost entry of whichever is present and
+// only when the peer itself is listed in trusted_proxies.
+static const char *s_rpc_client_addr_header(dap_http_simple_t *a_http_simple)
+{
+    if (!a_http_simple || !a_http_simple->http_client)
+        return NULL;
+    dap_http_header_t *l_hdr = dap_http_header_find(a_http_simple->http_client->in_headers, "X-Forwarded-For");
+    if (!l_hdr)
+        l_hdr = dap_http_header_find(a_http_simple->http_client->in_headers, "X-Real-IP");
+    return l_hdr ? l_hdr->value : NULL;
+}
+
 void dap_json_rpc_http_plain_proc(dap_http_simple_t *a_http_simple, void *a_arg)
 {
     dap_return_if_fail(a_http_simple);
@@ -133,9 +147,13 @@ void dap_json_rpc_http_plain_proc(dap_http_simple_t *a_http_simple, void *a_arg)
     if (!l_return_code)                                   /* proc registered by the service itself */
         return;
     // Per-source budget, shared with the CLI port and the signed /exec_cmd path: a caller must not
-    // get an unthrottled stream just because it found the plain RPC port. Loopback is exempt.
+    // get an unthrottled stream just because it found the plain RPC port. The peer of a proxied
+    // request is the proxy itself (loopback), which the plain check exempts, so the budget key is
+    // taken from the client address the proxy reports - [cli-server] trusted_proxies decides
+    // whether that header may be believed at all.
     if (a_http_simple->http_client && a_http_simple->http_client->esocket &&
-        !dap_cli_server_rate_limit_check_addr(&a_http_simple->http_client->esocket->addr_storage)) {
+        !dap_cli_server_rate_limit_check_addr_xff(&a_http_simple->http_client->esocket->addr_storage,
+                                                  s_rpc_client_addr_header(a_http_simple))) {
         *l_return_code = Http_Status_TooManyRequests;
         return;
     }
@@ -329,7 +347,8 @@ void dap_json_rpc_http_proc(dap_http_simple_t *a_http_simple, void *a_arg)
     // as on the CLI port. Checked before any decode work; on refusal no body
     // is produced - the 429 status set here is framed by the HTTP layer.
     if (a_http_simple->http_client && a_http_simple->http_client->esocket &&
-        !dap_cli_server_rate_limit_check_addr(&a_http_simple->http_client->esocket->addr_storage)) {
+        !dap_cli_server_rate_limit_check_addr_xff(&a_http_simple->http_client->esocket->addr_storage,
+                                                  s_rpc_client_addr_header(a_http_simple))) {
         *return_code = Http_Status_TooManyRequests;
         return;
     }

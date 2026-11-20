@@ -228,6 +228,10 @@ typedef struct cli_cmd_arg {
     time_t time_start;
     bool restricted;
     bool is_heavy;
+    // Local callers (loopback, unix socket) never take an inflight slot: the pool
+    // exists to keep an external flood from starving the node, and the operator's
+    // own CLI must not queue behind it. The flag keeps acquire/release balanced.
+    bool no_backpressure;
     json_object *jobj;            /* parsed request body, handed to the executor thread */
     struct cli_cmd_arg *next;     /* executor pool queue link */
 } cli_cmd_arg_t;
@@ -664,6 +668,12 @@ void dap_cli_server_backpressure_release(bool a_is_heavy) {
     atomic_fetch_sub(a_is_heavy ? &s_cli_inflight_heavy : &s_cli_inflight, 1);
 }
 
+// Release the slot this argument actually took: a local caller took none.
+static void s_cli_backpressure_release_arg(cli_cmd_arg_t *a_arg) {
+    if (a_arg && !a_arg->no_backpressure)
+        dap_cli_server_backpressure_release(a_arg->is_heavy);
+}
+
 bool dap_cli_server_ready_check(char *a_reason, size_t a_reason_size)
 {
     if (a_reason && a_reason_size)
@@ -890,7 +900,13 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         l_arg->time_start = dap_nanotime_now();
 
         l_arg->is_heavy = s_cmd_is_heavy_request(l_method, l_jobj);
-        if (!s_backpressure_acquire_class(l_arg->is_heavy)) {
+        // A local caller (loopback or unix socket) is the operator, not the flood:
+        // it neither takes an inflight slot nor gets "busy" while external requests
+        // occupy the pool. This is what made the node's own CLI answer 429 during
+        // public RPC load.
+        l_arg->no_backpressure = l_is_loopback
+                || (a_es->addr_storage.ss_family != AF_INET && a_es->addr_storage.ss_family != AF_INET6);
+        if (!l_arg->no_backpressure && !s_backpressure_acquire_class(l_arg->is_heavy)) {
             // Same deferred-close behavior as the rate-limit response above:
             // write_finished_callback closes the socket after the 429 is sent.
             dap_events_socket_write_f_unsafe(a_es, "HTTP/1.1 429 Too Many Requests\r\n"
@@ -906,7 +922,7 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
             if (!s_cli_pool_enqueue(l_arg)) {
                 // Pool stopped between the admission gate and here (deinit):
                 // same cleanup as the dead-client skip - no reply, slot back.
-                dap_cli_server_backpressure_release(l_arg->is_heavy);
+                s_cli_backpressure_release_arg(l_arg);
                 json_object_put(l_arg->jobj);
                 DAP_DELETE(l_arg);
             }
@@ -921,7 +937,7 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
             int l_rc = pthread_create(&l_tid, &attr, s_cli_cmd_exec, l_arg);
             if (l_rc) {
                 log_it(L_ERROR, "Can't create CLI command thread, error %d", l_rc);
-                dap_cli_server_backpressure_release(l_arg->is_heavy);
+                s_cli_backpressure_release_arg(l_arg);
                 json_object_put(l_arg->jobj);
                 DAP_DELETE(l_arg);
             }
@@ -1084,7 +1100,7 @@ void dap_cli_server_deinit()
         while (s_cli_pool_head) {
             cli_cmd_arg_t *l_arg = s_cli_pool_head;
             s_cli_pool_head = l_arg->next;
-            dap_cli_server_backpressure_release(l_arg->is_heavy);
+            s_cli_backpressure_release_arg(l_arg);
             json_object_put(l_arg->jobj);
             DAP_DELETE(l_arg);
         }
@@ -1548,7 +1564,7 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
     // fixes). No output is produced or sent in that case.
     if (!s_cli_live_client_check(l_arg->es_uid)) {
         debug_if(s_debug_cli, L_INFO, "Client for es "DAP_FORMAT_ESOCKET_UUID" disconnected before command execution, skipping", l_arg->es_uid);
-        dap_cli_server_backpressure_release(l_arg->is_heavy);
+        s_cli_backpressure_release_arg(l_arg);
         json_object_put(l_arg->jobj);
         DAP_DELETE(l_arg);
         return;
@@ -1570,7 +1586,7 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
         // The request builder rejected the body (no "method", OOM): there is
         // no reply to frame, and treating the NULL as a body used to crash on
         // dap_strlen(). Release the slot and the client keeps its socket.
-        dap_cli_server_backpressure_release(l_arg->is_heavy);
+        s_cli_backpressure_release_arg(l_arg);
         DAP_DELETE(l_arg);
         return;
     }
@@ -1610,7 +1626,7 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
             log_it(L_CRITICAL, "%s", c_error_memory_alloc);
     }
     DAP_DELETE(l_ret);
-    dap_cli_server_backpressure_release(l_arg->is_heavy);
+    s_cli_backpressure_release_arg(l_arg);
     // TODO: pagination
     DAP_DELETE(l_arg);
 }
