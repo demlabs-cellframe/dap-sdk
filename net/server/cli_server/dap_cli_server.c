@@ -419,6 +419,69 @@ static bool s_backpressure_acquire_class(bool a_heavy) {
     return true;
 }
 
+// Defined with the trusted-proxy table below; the request key needs it earlier.
+static bool s_cli_peer_is_trusted_proxy(const struct sockaddr_storage *a_peer);
+
+// Value of a request header from the raw request buffer (case-insensitive name
+// match, value trimmed at the line end). Used for the client address the reverse
+// proxy reports: the peer of a proxied request is the proxy itself.
+static bool s_cli_request_header_value(const char *a_buf, size_t a_size, const char *a_name,
+                                       char *a_out, size_t a_out_size)
+{
+    if (!a_buf || !a_size || !a_name || !a_out || !a_out_size)
+        return false;
+    size_t l_name_len = strlen(a_name);
+    for (const char *p = a_buf; p && (size_t)(p - a_buf) < a_size; ) {
+        const char *l_line_end = strstr(p, "\r\n");
+        if (!l_line_end)
+            break;
+        if (!strncasecmp(p, a_name, l_name_len) && p[l_name_len] == ':') {
+            const char *l_v = p + l_name_len + 1;
+            while (l_v < l_line_end && *l_v == ' ')
+                ++l_v;
+            size_t l_n = (size_t)(l_line_end - l_v);
+            if (l_n >= a_out_size)
+                l_n = a_out_size - 1;
+            memcpy(a_out, l_v, l_n);
+            a_out[l_n] = '\0';
+            return l_n > 0;
+        }
+        p = l_line_end + 2;
+    }
+    return false;
+}
+
+// Rate-limit key for a request, client-aware: behind a trusted reverse proxy the
+// peer is loopback (which the plain path exempts, leaving the public API
+// unlimited), so the address the proxy reports is used instead. Anything else
+// falls back to the peer itself; unproxied loopback/unix callers stay exempt.
+static uint32_t s_cli_request_subnet_key(dap_events_socket_t *a_es, bool a_is_loopback)
+{
+    if (a_is_loopback && s_cli_peer_is_trusted_proxy(&a_es->addr_storage)) {
+        char l_client[64] = { 0 };
+        if (s_cli_request_header_value((const char *)a_es->buf_in, a_es->buf_in_size,
+                                       "X-Forwarded-For", l_client, sizeof(l_client))
+                || s_cli_request_header_value((const char *)a_es->buf_in, a_es->buf_in_size,
+                                              "X-Real-IP", l_client, sizeof(l_client))) {
+            char *l_comma = strchr(l_client, ',');   // "client, proxy1, ..." - leftmost wins
+            if (l_comma)
+                *l_comma = '\0';
+            unsigned long l_addr = inet_addr(l_client);
+            if (l_addr != INADDR_NONE && l_addr != htonl(INADDR_LOOPBACK))
+                return ntohl(l_addr) >> 16;
+        }
+        return 0;
+    }
+    if (a_es->addr_storage.ss_family == AF_INET)
+        return ntohl(((struct sockaddr_in *)&a_es->addr_storage)->sin_addr.s_addr) >> 16;
+    if (a_es->addr_storage.ss_family == AF_INET6) {
+        uint64_t l_hi = 0;
+        memcpy(&l_hi, ((struct sockaddr_in6 *)&a_es->addr_storage)->sin6_addr.s6_addr, sizeof(l_hi));
+        return (uint32_t)(l_hi >> 48);
+    }
+    return 0;
+}
+
 // Token-bucket check for the source /16. Returns true if the request is
 // allowed and consumes one token; false if the subnet is over its budget.
 // a_subnet_key == 0 (unknown/non-IPv4 family) always passes — this limiter
@@ -846,17 +909,11 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         // per-IP limiting alone would not have helped. Loopback and
         // unix-socket callers (local tooling, node-cli) bypass this — they
         // are not the threat model.
-        if (!l_is_loopback
-                && (a_es->addr_storage.ss_family == AF_INET || a_es->addr_storage.ss_family == AF_INET6)) {
-            uint32_t l_subnet_key = 0;
-            if (a_es->addr_storage.ss_family == AF_INET)
-                l_subnet_key = ntohl(((struct sockaddr_in*)&a_es->addr_storage)->sin_addr.s_addr) >> 16;
-            else { // fold the v6 address into the same /16-style bucket space
-                uint64_t l_hi = 0;
-                memcpy(&l_hi, ((struct sockaddr_in6*)&a_es->addr_storage)->sin6_addr.s6_addr, sizeof(l_hi));
-                l_subnet_key = (uint32_t)(l_hi >> 48);
-            }
-            if (!s_cli_rate_limit_check(l_subnet_key)) {
+        // The key is the end client: behind the reverse proxy the peer is loopback and
+        // would be exempt as "local tooling", which left the whole public API unlimited.
+        uint32_t l_subnet_key = s_cli_request_subnet_key(a_es, l_is_loopback);
+        {
+            if (l_subnet_key && !s_cli_rate_limit_check(l_subnet_key)) {
                 // Queue the response before signalling close. The reactor only
                 // honors a pending close once buf_out is empty/flushed; setting
                 // SIGNAL_CLOSE immediately after writing would prevent the
