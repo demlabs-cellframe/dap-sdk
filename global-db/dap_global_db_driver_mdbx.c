@@ -717,6 +717,25 @@ size_t     l_upper_limit_of_db_size = 16;
     if ( MDBX_SUCCESS != (rc = mdbx_env_open(s_mdbx_env, s_db_path, l_env_flags, 0664)) )
         return  log_it (L_CRITICAL, "mdbx_env_open (%s): (%d) %s", s_db_path, rc, mdbx_strerror(rc)),  -EINVAL;
 
+    // An existing environment keeps the geometry recorded in its meta pages, so the
+    // limit set before the open applies only to a database this call creates. Without
+    // this, raising mdbx_upper_limit_of_db_size on a node that already hit MAP_FULL
+    // changed nothing: it kept reporting "storage full" with the new value in the log
+    // until the database was thrown away. Re-apply it to the live environment; a
+    // refusal (e.g. the configured upper is below the current file size) is logged and
+    // the node keeps running with the stored geometry instead of failing to start.
+    if (MDBX_SUCCESS != (rc = mdbx_env_set_geometry(s_mdbx_env, -1, -1,
+                                                    l_upper_limit_of_db_size, -1, -1, -1)))
+        log_it(L_WARNING, "mdbx_env_set_geometry after open (%s): (%d) %s - the database keeps "
+               "the size limit it was created with", s_db_path, rc, mdbx_strerror(rc));
+    else {
+        MDBX_envinfo l_info;
+        if (mdbx_env_info_ex(s_mdbx_env, NULL, &l_info, sizeof(l_info)) == MDBX_SUCCESS)
+            log_it(L_NOTICE, "MDBX geometry applied to the open database: now %" DAP_UINT64_FORMAT_U
+                   ", upper limit %" DAP_UINT64_FORMAT_U " bytes",
+                   l_info.mi_geo.current, l_info.mi_geo.upper);
+    }
+
     /*
      * Since MDBX don't maintain a list of subDB with public API, we will use a "MASTER Table",
      * be advised that this MASTER teble is not maintained accurately!!!
