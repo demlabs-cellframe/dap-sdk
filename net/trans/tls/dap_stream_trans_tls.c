@@ -147,6 +147,13 @@ static int s_tls_session_create(dap_stream_t *a_stream, dap_net_session_params_t
 static int s_tls_session_start(dap_stream_t *a_stream, uint32_t a_session_id,
                                dap_net_trans_ready_cb_t a_callback);
 
+/* TLS_DIRECT owns only the read path (s_tls_read_cb unwraps TLS records);
+ * write/error/delete stay generic — declared via caps, consumed by the FSM. */
+static uint32_t s_tls_direct_caps(dap_net_trans_t *a_trans)
+{
+    return dap_tls_dap_get_caps(a_trans) | DAP_NET_TRANS_CAP_TRANSPORT_READ;
+}
+
 static const dap_net_trans_ops_t s_tls_ops = {
     .init             = s_tls_init,
     .deinit           = s_tls_deinit,
@@ -154,7 +161,7 @@ static const dap_net_trans_ops_t s_tls_ops = {
     .write            = s_tls_write,
     .read             = s_tls_read,
     .close            = s_tls_close,
-    .get_capabilities = dap_tls_dap_get_caps,
+    .get_capabilities = s_tls_direct_caps,
     .handshake_init   = s_tls_handshake_init,
     .session_create   = s_tls_session_create,
     .session_start    = s_tls_session_start

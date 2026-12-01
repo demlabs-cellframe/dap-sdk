@@ -284,9 +284,7 @@ static int s_shadowtls_stage_prepare(dap_net_trans_t *a_trans,
 static uint32_t s_shadowtls_caps(dap_net_trans_t *a_trans)
 {
     UNUSED(a_trans);
-    return DAP_NET_TRANS_CAP_RELIABLE | DAP_NET_TRANS_CAP_ORDERED |
-           DAP_NET_TRANS_CAP_OBFUSCATION | DAP_NET_TRANS_CAP_BIDIRECTIONAL |
-           DAP_NET_TRANS_CAP_HIGH_THROUGHPUT | DAP_NET_TRANS_CAP_MIMICRY;
+    return dap_carrier_dap_caps(0);
 }
 
 static const dap_net_trans_ops_t s_shadowtls_ops = {

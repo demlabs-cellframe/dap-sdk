@@ -123,7 +123,10 @@ typedef enum dap_net_trans_cap {
     DAP_NET_TRANS_CAP_MULTIPLEXING     = 0x0020,  ///< Multiple streams per connection
     DAP_NET_TRANS_CAP_BIDIRECTIONAL    = 0x0040,  ///< Full duplex
     DAP_NET_TRANS_CAP_LOW_LATENCY      = 0x0080,  ///< Optimized for latency
-    DAP_NET_TRANS_CAP_HIGH_THROUGHPUT  = 0x0100   ///< Optimized for bandwidth
+    DAP_NET_TRANS_CAP_HIGH_THROUGHPUT  = 0x0100,  ///< Optimized for bandwidth
+    DAP_NET_TRANS_CAP_TRANSPORT_READ   = 0x0200,  ///< Transport owns the esocket read path (generic stream read cb must not be installed)
+    DAP_NET_TRANS_CAP_TRANSPORT_IO     = 0x0400,  ///< Transport owns ALL esocket callbacks (read/write/error/delete); implies TRANSPORT_READ
+    DAP_NET_TRANS_CAP_NO_SESSION_RESUME = 0x0800  ///< Every connect needs a fresh handshake; DAP session-resume must be skipped
 } dap_net_trans_cap_t;
 
 /**

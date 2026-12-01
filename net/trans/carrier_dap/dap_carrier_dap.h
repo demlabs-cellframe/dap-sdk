@@ -100,6 +100,15 @@ typedef struct dap_carrier_dap_ctx {
 
 const char *dap_carrier_phase_str(dap_carrier_phase_t a_phase);
 
+/**
+ * Base capabilities of every carrier_dap transport. The phase machine owns
+ * ALL esocket callbacks (TRANSPORT_IO) and always runs a fresh ENC handshake
+ * (NO_SESSION_RESUME); the client FSM dispatches on these caps, so adding or
+ * removing a carrier transport never requires touching shared FSM code.
+ * a_extra: transport-specific bits (e.g. PADDING/MULTIPLEXING).
+ */
+uint32_t dap_carrier_dap_caps(uint32_t a_extra);
+
 /* esocket callbacks — install on the data / ctrl esockets at stage_prepare. */
 void dap_carrier_dap_read_cb(dap_events_socket_t *a_es, void *a_arg);
 void dap_carrier_dap_ctrl_read_cb(dap_events_socket_t *a_es, void *a_arg);

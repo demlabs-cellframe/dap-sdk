@@ -322,10 +322,17 @@ static int s_tls13_client_start(dap_stream_t *stream,uint32_t session,dap_net_tr
     if (callback) callback(stream,0);
     return 0;
 }
+/* TLS13/WSS own all esocket callbacks (framed TLS reactor read path) and
+ * always run a fresh handshake — declared via caps, consumed by the FSM. */
+static uint32_t s_tls13_client_caps(dap_net_trans_t *a_trans)
+{
+    return dap_tls_dap_get_caps(a_trans) |
+           DAP_NET_TRANS_CAP_TRANSPORT_IO | DAP_NET_TRANS_CAP_NO_SESSION_RESUME;
+}
 static const dap_net_trans_ops_t s_tls13_client_ops={
     .stage_prepare=s_tls13_client_prepare,.handshake_init=s_tls13_client_handshake,
     .session_create=s_tls13_client_session,.session_start=s_tls13_client_start,
-    .write=s_tls13_client_write,.close=s_tls13_client_close,.get_capabilities=dap_tls_dap_get_caps
+    .write=s_tls13_client_write,.close=s_tls13_client_close,.get_capabilities=s_tls13_client_caps
 };
 
 int dap_net_trans_tls13_register(void)

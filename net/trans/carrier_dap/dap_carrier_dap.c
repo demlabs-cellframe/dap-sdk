@@ -25,6 +25,15 @@
 
 #define LOG_TAG "dap_carrier_dap"
 
+uint32_t dap_carrier_dap_caps(uint32_t a_extra)
+{
+    return DAP_NET_TRANS_CAP_RELIABLE | DAP_NET_TRANS_CAP_ORDERED |
+           DAP_NET_TRANS_CAP_OBFUSCATION | DAP_NET_TRANS_CAP_BIDIRECTIONAL |
+           DAP_NET_TRANS_CAP_HIGH_THROUGHPUT | DAP_NET_TRANS_CAP_MIMICRY |
+           DAP_NET_TRANS_CAP_TRANSPORT_IO | DAP_NET_TRANS_CAP_NO_SESSION_RESUME |
+           a_extra;
+}
+
 const char *dap_carrier_phase_str(dap_carrier_phase_t a_phase)
 {
     switch (a_phase) {

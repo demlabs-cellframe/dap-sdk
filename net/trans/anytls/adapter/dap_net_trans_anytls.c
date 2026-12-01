@@ -288,10 +288,7 @@ static int s_anytls_stage_prepare(dap_net_trans_t *a_trans,
 static uint32_t s_anytls_caps(dap_net_trans_t *a_trans)
 {
     UNUSED(a_trans);
-    return DAP_NET_TRANS_CAP_RELIABLE | DAP_NET_TRANS_CAP_ORDERED |
-           DAP_NET_TRANS_CAP_OBFUSCATION | DAP_NET_TRANS_CAP_BIDIRECTIONAL |
-           DAP_NET_TRANS_CAP_HIGH_THROUGHPUT | DAP_NET_TRANS_CAP_MIMICRY |
-           DAP_NET_TRANS_CAP_PADDING | DAP_NET_TRANS_CAP_MULTIPLEXING;
+    return dap_carrier_dap_caps(DAP_NET_TRANS_CAP_PADDING | DAP_NET_TRANS_CAP_MULTIPLEXING);
 }
 
 static const dap_net_trans_ops_t s_anytls_ops = {

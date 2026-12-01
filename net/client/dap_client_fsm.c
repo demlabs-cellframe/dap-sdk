@@ -738,24 +738,25 @@ static void s_worker_execute_stage(void *a_arg)
 
             dap_events_socket_callbacks_t l_stream_cbs;
             dap_client_trans_ctx_get_stream_callbacks(&l_stream_cbs);
+            /* Capability-based dispatch: a transport that owns its esocket IO
+             * path declares TRANSPORT_READ / TRANSPORT_IO via get_capabilities.
+             * No per-transport IDs here — adding/removing a transport module
+             * must not require changes in the shared FSM. */
+            uint32_t l_trans_caps = 0;
+            dap_net_trans_t *l_io_trans = l_tc->stream->trans;
+            if (l_io_trans && l_io_trans->ops && l_io_trans->ops->get_capabilities)
+                l_trans_caps = l_io_trans->ops->get_capabilities(l_io_trans);
             bool l_keep_transport_read =
                 (l_tc->stream->esocket->type == DESCRIPTOR_TYPE_SOCKET_UDP) ||
-                (l_client->trans_type == DAP_NET_TRANS_TLS_DIRECT) ||
-                (l_client->trans_type == DAP_NET_TRANS_TLS13) ||
-                (l_client->trans_type == DAP_NET_TRANS_WSS) ||
-                (l_client->trans_type == DAP_NET_TRANS_REALITY);
+                (l_trans_caps & (DAP_NET_TRANS_CAP_TRANSPORT_READ | DAP_NET_TRANS_CAP_TRANSPORT_IO));
             if (!l_keep_transport_read) {
                 l_tc->stream->esocket->callbacks.read_callback = l_stream_cbs.read_callback;
             }
-            if (l_client->trans_type != DAP_NET_TRANS_TLS13 && l_client->trans_type != DAP_NET_TRANS_WSS &&
-                l_client->trans_type != DAP_NET_TRANS_REALITY)
+            if (!(l_trans_caps & DAP_NET_TRANS_CAP_TRANSPORT_IO)) {
                 l_tc->stream->esocket->callbacks.write_callback = l_stream_cbs.write_callback;
-            if (l_client->trans_type != DAP_NET_TRANS_TLS13 && l_client->trans_type != DAP_NET_TRANS_WSS &&
-                l_client->trans_type != DAP_NET_TRANS_REALITY)
                 l_tc->stream->esocket->callbacks.error_callback = l_stream_cbs.error_callback;
-            if (l_client->trans_type != DAP_NET_TRANS_TLS13 && l_client->trans_type != DAP_NET_TRANS_WSS &&
-                l_client->trans_type != DAP_NET_TRANS_REALITY)
                 l_tc->stream->esocket->callbacks.delete_callback = l_stream_cbs.delete_callback;
+            }
         }
 
         // Session start — pass a real callback so the transport can signal
@@ -1440,10 +1441,14 @@ static void s_fsm_dispatch_stage_to_worker(dap_client_fsm_t *a_fsm)
     if (a_fsm->stage == STAGE_ENC_INIT) {
         dap_net_trans_ctx_t *l_tc = a_fsm->trans_ctx;
         dap_client_t *l_client = a_fsm->client;
-        /* A fresh TLS13 connection must authenticate its peer and establish
-         * the framed ENC/CTL state even when a previous DAP key exists. */
-        const bool l_resume = l_client->trans_type != DAP_NET_TRANS_TLS13 && l_client->trans_type != DAP_NET_TRANS_WSS &&
-                              l_client->trans_type != DAP_NET_TRANS_REALITY &&
+        /* Transports that must authenticate the peer and run a fresh ENC/CTL
+         * handshake on every connection declare NO_SESSION_RESUME via caps;
+         * a saved DAP key must not skip their handshake. */
+        uint32_t l_enc_caps = 0;
+        dap_net_trans_t *l_enc_trans = dap_net_trans_find(l_client->trans_type);
+        if (l_enc_trans && l_enc_trans->ops && l_enc_trans->ops->get_capabilities)
+            l_enc_caps = l_enc_trans->ops->get_capabilities(l_enc_trans);
+        const bool l_resume = !(l_enc_caps & DAP_NET_TRANS_CAP_NO_SESSION_RESUME) &&
                               l_client->session_resume_mode && l_tc && l_tc->session_key;
 
         // Validate address
