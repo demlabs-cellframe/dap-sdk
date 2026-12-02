@@ -53,6 +53,14 @@ typedef struct dap_cli_server_cmd_override{
 // node resources.
 #define DAP_CLI_CMD_FLAG_HEAVY (1U << 0) /* subject to a tighter concurrency cap than regular commands */
 
+// Finer-grained classification for commands that mix cheap and expensive
+// subcommands (e.g. "wallet info" vs "wallet outputs"). Called on the reactor
+// thread with the already-parsed request: a_argv is the command line split on
+// ';' (a_argv[0] is the command name), a_argc its length. Must be cheap and
+// must not take any lock held by command handlers. Returns true for HEAVY.
+// When set, it replaces DAP_CLI_CMD_FLAG_HEAVY for this command.
+typedef bool (*dap_cli_server_cmd_heavy_check_t)(int a_argc, char **a_argv);
+
 typedef struct dap_cli_cmd{
     char name[32]; /* User printable name of the function. */
     union {
@@ -66,6 +74,7 @@ typedef struct dap_cli_cmd{
     char *doc_ex; /* Full documentation for this function.  */
     dap_cli_server_cmd_override_t overrides; /* Used to change default behaviour */
     uint32_t flags; /* DAP_CLI_CMD_FLAG_* bitmask, see above */
+    dap_cli_server_cmd_heavy_check_t heavy_check; /* optional per-subcommand classifier, see above */
     UT_hash_handle hh;
 } dap_cli_cmd_t;
 
@@ -88,6 +97,33 @@ int dap_cli_server_cmd_find_option_val( char** argv, int arg_start, int arg_end,
 int dap_cli_server_cmd_check_option( char** argv, int arg_start, int arg_end, const char *opt_name);
 void dap_cli_server_cmd_apply_overrides(const char * a_name, const dap_cli_server_cmd_override_t a_overrides);
 void dap_cli_server_cmd_flags_set(const char *a_name, uint32_t a_flags);
+void dap_cli_server_cmd_heavy_check_set(const char *a_name, dap_cli_server_cmd_heavy_check_t a_check);
+
+// Readiness of the node's RPC surface for L7 gateways/balancers. The CLI port
+// answers "GET /health" itself (no executor slot, no command lookup) with
+// 200 when the callback reports ready and 503 otherwise; the callback fills
+// a_reason (NUL-terminated, may be left empty) with a short machine-readable
+// cause such as "net Backbone NET_STATE_SYNC_CHAINS". Without a registered
+// callback the node always reports ready. Called on the reactor thread: it
+// must only read already-maintained state, never scan data.
+typedef bool (*dap_cli_server_ready_callback_t)(char *a_reason, size_t a_reason_size);
+void dap_cli_server_ready_callback_set(dap_cli_server_ready_callback_t a_callback);
+
+// Readiness of the node as reported by the callback above; true when no callback is registered.
+// Entry points that expose their own /health (the standalone RPC service) use this instead of
+// duplicating the readiness rules.
+bool dap_cli_server_ready_check(char *a_reason, size_t a_reason_size);
+
+// Whether a peer address is the loopback address a caller is trusted from. Same rule the CLI
+// port uses: exactly 127.0.0.1 and ::1 - the other 127.0.0.0/8 addresses count as remote, and
+// unix sockets are not loopback either (the CLI trusts them separately, by address family).
+bool dap_cli_server_addr_is_loopback(const struct sockaddr_storage *a_addr);
+
+// JSON array of the registered commands, for entry points that publish the command set to their
+// own clients: each element is {"name", "doc", "public"}. a_allowed_cmds (NULL-terminated) is the
+// set considered public - the same list the RPC service enforces; with a_all_public every command
+// is reported as public (an endpoint that runs the whole set). Caller frees the returned string.
+char *dap_cli_server_cmd_list_json(const char **a_allowed_cmds, bool a_all_public);
 
 // Shared backpressure gate for every entry point that ends up calling
 // dap_cli_cmd_exec() — the unix/tcp CLI port (dap_cli_server.c) and the
@@ -107,6 +143,10 @@ bool dap_cli_server_backpressure_acquire_method(const char *a_method, bool *a_ou
 // the CLI port limiter). Intended for the signed HTTP /exec_cmd path, to run
 // before request decode. Non-IPv4 sources always pass.
 bool dap_cli_server_rate_limit_check_addr(const struct sockaddr_storage *a_addr);
+// Same budget, but behind a trusted reverse proxy ([cli-server] trusted_proxies) the
+// client key is taken from the first X-Forwarded-For address; pass a_xff = NULL to
+// fall back to the peer-address check.
+bool dap_cli_server_rate_limit_check_addr_xff(const struct sockaddr_storage *a_peer, const char *a_xff);
 
 void dap_cli_server_backpressure_release(bool a_is_heavy);
 
@@ -150,7 +190,29 @@ void dap_cli_cmd_reply_stream_begin_nested(void);
 void dap_cli_cmd_reply_stream_nested_end(void);
 void dap_cli_cmd_reply_add(json_object **a_arr_reply, json_object *a_obj);
 
+// Lets a command handler turn its reply into "HTTP/1.1 503 Service Unavailable"
+// with a Retry-After header (e.g. an index it depends on is still being built
+// and answering would mean a full scan instead). The JSON-RPC body is still
+// sent, so the client can tell the reason apart from an overload 429.
+// Thread-local to the executing command; ignored outside the CLI port path.
+void dap_cli_cmd_reply_set_unavailable(unsigned a_retry_after_sec);
+
+// A command that already holds its reply as a JSON string (a serialized cache hit) hands it over
+// here instead of building a json tree the executor would immediately serialize back: the string
+// is embedded into the response verbatim and freed. Ownership passes to the executor; any
+// unreleased value is dropped when the next command starts on this thread.
+void dap_cli_cmd_reply_set_raw_json(char *a_json);
+
 //for json
 int json_commands(const char * a_name);
 char *dap_cli_cmd_exec(char *a_req_str);
+
+// The same executor for a caller that has already parsed the request body: no second
+// json_tokener pass. Takes ownership of a_jobj (frees it on every exit path). Unrestricted -
+// the caller did its own access control (the CLI port's restricted variant is internal).
+char *dap_cli_cmd_exec_json(json_object *a_jobj);
+
+// Backpressure classification from an already-parsed request body: same inflight/heavy decision
+// as the raw-string variant, minus the second json_tokener pass. Does not take ownership.
+bool dap_cli_server_backpressure_acquire_json(json_object *a_jobj, bool *a_out_is_heavy);
 int dap_cli_server_get_version();

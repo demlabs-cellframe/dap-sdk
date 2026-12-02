@@ -48,6 +48,8 @@
 #include "dap_json_rpc_errors.h"
 #include "dap_json_rpc_request.h"
 #include "dap_json_rpc_response.h"
+#include "dap_json_rpc_params.h"
+#include "dap_events.h"
 #include "dap_cli_http_docs.h"
 
 #define LOG_TAG "dap_cli_server"
@@ -76,8 +78,19 @@ static bool s_cli_debug_more_cfg = false;            /* "debug-more" */
 // lives with the service that registered the command, not here.
 static _Atomic int s_cli_inflight = 0;
 static _Atomic int s_cli_inflight_heavy = 0;
+// Defaults before init (unit tests use the gate without init); init derives
+// them from the CPU count unless [cli-server] max_inflight[_heavy] is set.
 static int s_cli_max_inflight = 32;
 static int s_cli_max_inflight_heavy = 4;
+
+// _Atomic of a function-pointer type is not valid C and is rejected by
+// Linux clang/Android; store the callback as void* and cast at the edges
+// (registered once at init, read on GET /health).
+static _Atomic(void *) s_cli_ready_callback = NULL;
+static _Thread_local unsigned s_cli_reply_unavailable_retry_after = 0;
+// A command's pre-serialized reply (see dap_cli_cmd_reply_set_raw_json): consumed by the
+// executor's tail, dropped when the next command starts on this thread.
+static _Thread_local char *s_cli_reply_raw_json = NULL;
 
 // Per-source rate limiting: a crawler is rarely a single address. Production
 // incidents were driven by many hosts inside the same /16 (see
@@ -215,6 +228,10 @@ typedef struct cli_cmd_arg {
     time_t time_start;
     bool restricted;
     bool is_heavy;
+    // Local callers (loopback, unix socket) never take an inflight slot: the pool
+    // exists to keep an external flood from starving the node, and the operator's
+    // own CLI must not queue behind it. The flag keeps acquire/release balanced.
+    bool no_backpressure;
     json_object *jobj;            /* parsed request body, handed to the executor thread */
     struct cli_cmd_arg *next;     /* executor pool queue link */
 } cli_cmd_arg_t;
@@ -233,7 +250,7 @@ static bool s_cli_pool_ready = false;
 static bool s_cli_pool_shutdown = false;
 
 static void *s_cli_pool_worker(void *a_arg);
-static void s_cli_pool_enqueue(cli_cmd_arg_t *a_arg);
+static bool s_cli_pool_enqueue(cli_cmd_arg_t *a_arg);
 static void *s_cli_cmd_exec(void *a_arg);
 
 // Streaming reply assembly: heavy listing commands (block list, tx_history,
@@ -254,7 +271,7 @@ static void s_cli_reply_stream_open(const char *a_prefix)
     s_cli_reply_stream_used = true;
     s_cli_reply_stream_elems = 0;
     if (s_cli_reply_stream)
-        DAP_DELETE(s_cli_reply_stream);
+        dap_string_free(s_cli_reply_stream, true);
     s_cli_reply_stream = dap_string_new(a_prefix);
     if (!s_cli_reply_stream)
         s_cli_reply_stream_used = false;
@@ -318,9 +335,8 @@ static char *s_cli_reply_stream_take(void)
         if (s_cli_reply_stream_nested)   // the caller never closed its listing element
             dap_string_append(s_cli_reply_stream, "]");
         dap_string_append(s_cli_reply_stream, "]");
-        // dap_string has no detach-buffer helper: copy, then release
-        l_ret = dap_strdup(s_cli_reply_stream->str);
-        DAP_DELETE(s_cli_reply_stream);
+        // Detach the buffer: the caller owns it from here on
+        l_ret = dap_string_free(s_cli_reply_stream, false);
     }
     s_cli_reply_stream = NULL;
     s_cli_reply_stream_used = false;
@@ -338,6 +354,11 @@ static void s_cli_cmd_process(cli_cmd_arg_t *a_arg);
 static bool s_allowed_cmd_check_method(const char *a_method) {
     if (!a_method)
         return false;
+    // The node's self-identification must always answer: monitoring tooling
+    // (diagtool, dashboards) that cannot pass the allowed_cmd gate would
+    // otherwise report stale/no version data. Nothing sensitive is revealed.
+    if (!dap_strcmp(a_method, "version"))
+        return true;
     bool l_allowed = !!dap_str_find(s_cli_allowed_cmd_list, a_method);
     debug_if(!l_allowed, L_ERROR, "Command %s is restricted", a_method);
     return l_allowed;
@@ -352,6 +373,118 @@ static bool s_cmd_is_heavy_method(const char *a_method) {
         return false;
     dap_cli_cmd_t *l_cmd = dap_cli_server_cmd_find(a_method);
     return l_cmd && (l_cmd->flags & DAP_CLI_CMD_FLAG_HEAVY);
+}
+
+// Same, for a request whose body is at hand: a command with a per-subcommand
+// classifier gets it applied to the request's own command line, so "wallet
+// outputs" lands in the heavy class while "wallet info" stays regular. The
+// command line is rebuilt here exactly the way the executor will build it
+// (dap_json_rpc_params_create_from_* + split on ';'); that is a few small
+// allocations on the reactor thread, paid only for such commands.
+static bool s_cmd_is_heavy_request(const char *a_method, json_object *a_jobj) {
+    if (!a_method)
+        return false;
+    dap_cli_cmd_t *l_cmd = dap_cli_server_cmd_find(a_method);
+    if (!l_cmd)
+        return false;
+    if (!l_cmd->heavy_check || !a_jobj)
+        return l_cmd->flags & DAP_CLI_CMD_FLAG_HEAVY;
+    json_object *l_params = NULL, *l_subcmd = NULL, *l_args = NULL;
+    json_object_object_get_ex(a_jobj, "params", &l_params);
+    json_object_object_get_ex(a_jobj, "subcommand", &l_subcmd);
+    json_object_object_get_ex(a_jobj, "arguments", &l_args);
+    dap_json_rpc_params_t *l_rpc_params = l_params
+            ? dap_json_rpc_params_create_from_array_list(l_params)
+            : dap_json_rpc_params_create_from_subcmd_and_args(l_subcmd, l_args, a_method);
+    const char *l_cmd_str = l_rpc_params ? dap_json_rpc_params_get(l_rpc_params, 0) : NULL;
+    // An unparsable command line cannot be classified: keep the static flag
+    // (the executor will reject the request anyway).
+    bool l_heavy = l_cmd->flags & DAP_CLI_CMD_FLAG_HEAVY;
+    if (l_cmd_str) {
+        char **l_argv = dap_strsplit(l_cmd_str, ";", -1);
+        if (l_argv) {
+            int l_argc = 0;
+            while (l_argv[l_argc])
+                ++l_argc;
+            l_heavy = l_cmd->heavy_check(l_argc, l_argv);
+            dap_strfreev(l_argv);
+        }
+    }
+    dap_json_rpc_params_remove_all(l_rpc_params);
+    return l_heavy;
+}
+
+static bool s_backpressure_acquire_class(bool a_heavy) {
+    _Atomic int *l_counter = a_heavy ? &s_cli_inflight_heavy : &s_cli_inflight;
+    int l_limit = a_heavy ? s_cli_max_inflight_heavy : s_cli_max_inflight;
+    if (atomic_fetch_add(l_counter, 1) >= l_limit) {
+        atomic_fetch_sub(l_counter, 1);
+        return false;
+    }
+    return true;
+}
+
+// Defined with the trusted-proxy table below; the request key needs it earlier.
+static bool s_cli_peer_is_trusted_proxy(const struct sockaddr_storage *a_peer);
+
+// Value of a request header from the raw request buffer (case-insensitive name
+// match, value trimmed at the line end). Used for the client address the reverse
+// proxy reports: the peer of a proxied request is the proxy itself.
+static bool s_cli_request_header_value(const char *a_buf, size_t a_size, const char *a_name,
+                                       char *a_out, size_t a_out_size)
+{
+    if (!a_buf || !a_size || !a_name || !a_out || !a_out_size)
+        return false;
+    size_t l_name_len = strlen(a_name);
+    for (const char *p = a_buf; p && (size_t)(p - a_buf) < a_size; ) {
+        const char *l_line_end = strstr(p, "\r\n");
+        if (!l_line_end)
+            break;
+        if (!strncasecmp(p, a_name, l_name_len) && p[l_name_len] == ':') {
+            const char *l_v = p + l_name_len + 1;
+            while (l_v < l_line_end && *l_v == ' ')
+                ++l_v;
+            size_t l_n = (size_t)(l_line_end - l_v);
+            if (l_n >= a_out_size)
+                l_n = a_out_size - 1;
+            memcpy(a_out, l_v, l_n);
+            a_out[l_n] = '\0';
+            return l_n > 0;
+        }
+        p = l_line_end + 2;
+    }
+    return false;
+}
+
+// Rate-limit key for a request, client-aware: behind a trusted reverse proxy the
+// peer is loopback (which the plain path exempts, leaving the public API
+// unlimited), so the address the proxy reports is used instead. Anything else
+// falls back to the peer itself; unproxied loopback/unix callers stay exempt.
+static uint32_t s_cli_request_subnet_key(dap_events_socket_t *a_es, bool a_is_loopback)
+{
+    if (a_is_loopback && s_cli_peer_is_trusted_proxy(&a_es->addr_storage)) {
+        char l_client[64] = { 0 };
+        if (s_cli_request_header_value((const char *)a_es->buf_in, a_es->buf_in_size,
+                                       "X-Forwarded-For", l_client, sizeof(l_client))
+                || s_cli_request_header_value((const char *)a_es->buf_in, a_es->buf_in_size,
+                                              "X-Real-IP", l_client, sizeof(l_client))) {
+            char *l_comma = strchr(l_client, ',');   // "client, proxy1, ..." - leftmost wins
+            if (l_comma)
+                *l_comma = '\0';
+            unsigned long l_addr = inet_addr(l_client);
+            if (l_addr != INADDR_NONE && l_addr != htonl(INADDR_LOOPBACK))
+                return ntohl(l_addr) >> 16;
+        }
+        return 0;
+    }
+    if (a_es->addr_storage.ss_family == AF_INET)
+        return ntohl(((struct sockaddr_in *)&a_es->addr_storage)->sin_addr.s_addr) >> 16;
+    if (a_es->addr_storage.ss_family == AF_INET6) {
+        uint64_t l_hi = 0;
+        memcpy(&l_hi, ((struct sockaddr_in6 *)&a_es->addr_storage)->sin6_addr.s6_addr, sizeof(l_hi));
+        return (uint32_t)(l_hi >> 48);
+    }
+    return 0;
 }
 
 // Token-bucket check for the source /16. Returns true if the request is
@@ -407,64 +540,321 @@ bool dap_cli_server_backpressure_acquire_method(const char *a_method, bool *a_ou
     bool l_heavy = s_cmd_is_heavy_method(a_method);
     if (a_out_is_heavy)
         *a_out_is_heavy = l_heavy;
-    _Atomic int *l_counter = l_heavy ? &s_cli_inflight_heavy : &s_cli_inflight;
-    int l_limit = l_heavy ? s_cli_max_inflight_heavy : s_cli_max_inflight;
-    if (atomic_fetch_add(l_counter, 1) >= l_limit) {
-        atomic_fetch_sub(l_counter, 1);
-        return false;
+    return s_backpressure_acquire_class(l_heavy);
+}
+
+// Classify and acquire one slot for a request whose body is already parsed. Shared by both
+// public wrappers - this is the only place that touches the counters here.
+static bool s_backpressure_acquire_json(json_object *a_jobj, bool *a_out_is_heavy) {
+    bool l_heavy = false;
+    if (a_jobj) {
+        json_object *l_jobj_method = NULL;
+        if (json_object_object_get_ex(a_jobj, "method", &l_jobj_method))
+            l_heavy = s_cmd_is_heavy_request(json_object_get_string(l_jobj_method), a_jobj);
     }
-    return true;
+    if (a_out_is_heavy)
+        *a_out_is_heavy = l_heavy;
+    return s_backpressure_acquire_class(l_heavy);
+}
+
+bool dap_cli_server_backpressure_acquire_json(json_object *a_jobj, bool *a_out_is_heavy) {
+    // Classification + slot acquisition from an already-parsed body (plain RPC service, CLI
+    // port): the same decision as the raw-string wrapper, without a second json_tokener pass.
+    return s_backpressure_acquire_json(a_jobj, a_out_is_heavy);
 }
 
 bool dap_cli_server_backpressure_acquire(const char *a_req_str, bool *a_out_is_heavy) {
-    // Convenience wrapper for callers that only have the raw body: extract
-    // the method with a single parse. The CLI port path uses
-    // dap_cli_server_backpressure_acquire_method() with the method it already
-    // extracted from its own parse of the same body.
-    const char *l_method = NULL;
+    // Convenience wrapper for callers that only have the raw body (signed /exec_cmd): one parse,
+    // then the same per-subcommand classification as the CLI port, so neither entry point can be
+    // used to bypass the other's heavy class. The slot is acquired exactly once - inside the
+    // classify helper.
+    bool l_ok = true, l_heavy = false;
     if (a_req_str) {
         enum json_tokener_error jterr;
-        json_object *l_jobj = json_tokener_parse_verbose(a_req_str, &jterr), *l_jobj_method = NULL;
-        if (jterr == json_tokener_success && l_jobj &&
-            json_object_object_get_ex(l_jobj, "method", &l_jobj_method))
-            l_method = json_object_get_string(l_jobj_method);
-        bool l_heavy = s_cmd_is_heavy_method(l_method);
+        json_object *l_jobj = json_tokener_parse_verbose(a_req_str, &jterr);
+        if (jterr == json_tokener_success && l_jobj)
+            l_ok = s_backpressure_acquire_json(l_jobj, &l_heavy);
         json_object_put(l_jobj);
-        if (a_out_is_heavy)
-            *a_out_is_heavy = l_heavy;
-        _Atomic int *l_counter = l_heavy ? &s_cli_inflight_heavy : &s_cli_inflight;
-        int l_limit = l_heavy ? s_cli_max_inflight_heavy : s_cli_max_inflight;
-        if (atomic_fetch_add(l_counter, 1) >= l_limit) {
-            atomic_fetch_sub(l_counter, 1);
-            return false;
-        }
-        return true;
-    }
+    } else
+        l_ok = s_backpressure_acquire_class(false);
     if (a_out_is_heavy)
-        *a_out_is_heavy = false;
-    if (atomic_fetch_add(&s_cli_inflight, 1) >= s_cli_max_inflight) {
-        atomic_fetch_sub(&s_cli_inflight, 1);
+        *a_out_is_heavy = l_heavy;
+    return l_ok;
+}
+
+// Trusted reverse proxies: when the direct peer is one of these, the client
+// identity for rate limiting (and only for it) is taken from the first
+// X-Forwarded-For address instead of the peer address - otherwise a proxy in
+// front of the node funnels every caller into one /16 bucket and they all
+// share a single budget. XFF from a non-trusted peer is ignored (spoofing).
+typedef struct { uint32_t addr, mask; } s_cli_trusted_proxy_t;
+static s_cli_trusted_proxy_t *s_cli_trusted_proxies = NULL;
+static size_t s_cli_trusted_proxy_count = 0;
+
+static bool s_cli_addr_in_subnet_v4(uint32_t a_addr_hbo, uint32_t a_net_hbo, uint32_t a_mask_hbo) {
+    return (a_addr_hbo & a_mask_hbo) == (a_net_hbo & a_mask_hbo);
+}
+
+static bool s_cli_peer_is_trusted_proxy(const struct sockaddr_storage *a_addr) {
+    if (!s_cli_trusted_proxy_count)
         return false;
+    uint32_t l_addr_hbo = 0;
+    if (a_addr->ss_family == AF_INET)
+        l_addr_hbo = ntohl(((const struct sockaddr_in *)a_addr)->sin_addr.s_addr);
+    else if (a_addr->ss_family == AF_INET6) {
+        const uint8_t *l_b = ((const struct sockaddr_in6 *)a_addr)->sin6_addr.s6_addr;
+        static const uint8_t c_v4mapped_prefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (memcmp(l_b, c_v4mapped_prefix, 12) == 0) // v4-mapped
+            l_addr_hbo = ntohl(*(const uint32_t *)(l_b + 12));
+        else
+            return false; // plain v6 proxies: list v6 entries separately later
+    } else
+        return false;
+    for (size_t i = 0; i < s_cli_trusted_proxy_count; ++i)
+        if (s_cli_addr_in_subnet_v4(l_addr_hbo, s_cli_trusted_proxies[i].addr, s_cli_trusted_proxies[i].mask))
+            return true;
+    return false;
+}
+
+// inet_addr() returns an unsigned 32-bit address in network order on every
+// platform; unsigned long is what the declaration uses and is at least 32 bits
+// everywhere. in_addr_t itself is not in the Windows headers, so naming it here
+// breaks the MinGW build.
+static bool s_cli_trusted_proxy_parse(const char *a_entry, s_cli_trusted_proxy_t *a_out) {
+    char l_buf[64] = {0};
+    if (!a_entry || strlen(a_entry) >= sizeof(l_buf))
+        return false;
+    strcpy(l_buf, a_entry);
+    char *l_slash = strchr(l_buf, '/');
+    uint32_t l_bits = 32;
+    if (l_slash) {
+        *l_slash = 0;
+        l_bits = (uint32_t)atoi(l_slash + 1);
+        if (l_bits > 32)
+            return false;
     }
+    unsigned long l_addr = inet_addr(l_buf);
+    if (l_addr == INADDR_NONE)
+        return false;
+    a_out->addr = ntohl(l_addr);
+    a_out->mask = l_bits ? (l_bits == 32 ? 0xffffffffu : ~((1u << (32 - l_bits)) - 1)) : 0;
     return true;
+}
+
+static void s_cli_trusted_proxies_load(const char *a_cfg_section) {
+    uint16_t l_count = 0;
+    const char **l_entries = dap_config_get_array_str(g_config, a_cfg_section, "trusted_proxies", &l_count);
+    if (!l_entries || !l_count)
+        return;
+    s_cli_trusted_proxies = DAP_NEW_Z_COUNT(s_cli_trusted_proxy_t, l_count);
+    if (!s_cli_trusted_proxies) {
+        log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+        return;
+    }
+    for (uint16_t i = 0; i < l_count; ++i) {
+        s_cli_trusted_proxy_t l_p;
+        if (s_cli_trusted_proxy_parse(l_entries[i], &l_p)) {
+            s_cli_trusted_proxies[s_cli_trusted_proxy_count++] = l_p;
+            log_it(L_NOTICE, "Trusted proxy added: %s", l_entries[i]);
+        } else
+            log_it(L_WARNING, "Bad trusted_proxies entry #%u: \"%s\" (expected a.b.c.d[/bits])", i, l_entries[i]);
+    }
 }
 
 // Rate-limit check for an arbitrary connection source, exported so the signed
 // HTTP /exec_cmd path can apply the very same per-/16 budget as the CLI port
 // before paying for request decode/verify.
+// Subnet key from the real client address: the direct peer, unless the peer
+// is a trusted reverse proxy - then the first X-Forwarded-For address. A
+// malformed/absent XFF from a trusted proxy falls back to the peer address.
+static uint32_t s_cli_client_subnet_key(const struct sockaddr_storage *a_peer, const char *a_xff) {
+    if (a_xff && s_cli_peer_is_trusted_proxy(a_peer)) {
+        // first entry only: the leftmost address is the one the end client
+        // cannot change after the proxy has set it
+        char l_first[64] = {0};
+        size_t l_n = 0;
+        while (a_xff[l_n] && a_xff[l_n] != ',' && l_n < sizeof(l_first) - 1) {
+            l_first[l_n] = a_xff[l_n];
+            ++l_n;
+        }
+        // trim spaces
+        while (l_n && l_first[l_n-1] == ' ') l_first[--l_n] = 0;
+        unsigned long l_client = inet_addr(l_first);
+        if (l_client != INADDR_NONE)
+            return ntohl(l_client) >> 16;
+        // fell through: unparseable XFF - treat the proxy as the client
+    }
+    if (a_peer->ss_family == AF_INET6) {
+        if (IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)a_peer)->sin6_addr))
+            return 0;
+        uint64_t l_hi = 0;
+        memcpy(&l_hi, ((const struct sockaddr_in6 *)a_peer)->sin6_addr.s6_addr, sizeof(l_hi));
+        return (uint32_t)(l_hi >> 48);
+    } else if (a_peer->ss_family == AF_INET) {
+        if (((const struct sockaddr_in *)a_peer)->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+            return 0;
+        return ntohl(((const struct sockaddr_in *)a_peer)->sin_addr.s_addr) >> 16;
+    }
+    return 0;
+}
+
+// Rate-limit gate with XFF awareness for the HTTP entry points: the caller
+// passes the peer address and the raw X-Forwarded-For header value (or NULL).
+// Behind a trusted reverse proxy the budget key is the end client's /16;
+// everywhere else this is the plain per-peer check.
+bool dap_cli_server_rate_limit_check_addr_xff(const struct sockaddr_storage *a_peer, const char *a_xff) {
+    if (!a_peer)
+        return true;
+    uint32_t l_subnet_key = s_cli_client_subnet_key(a_peer, a_xff);
+    if (!l_subnet_key)
+        return true;
+    return s_cli_rate_limit_check(l_subnet_key);
+}
+
 bool dap_cli_server_rate_limit_check_addr(const struct sockaddr_storage *a_addr) {
-    if (!a_addr || a_addr->ss_family != AF_INET)
+    if (!a_addr)
         return true;
-    // Loopback is not the threat model (local tooling, tests) and the CLI
+    // Loopback (v4 and v6) is not the threat model (local tooling, tests) and the CLI
     // port exempts it explicitly - keep the two entry points consistent.
-    if (((const struct sockaddr_in *)a_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+    uint32_t l_subnet_key = 0;
+    if (a_addr->ss_family == AF_INET6) {
+        if (IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)a_addr)->sin6_addr))
+            return true;
+        uint64_t l_hi = 0;
+        memcpy(&l_hi, ((const struct sockaddr_in6 *)a_addr)->sin6_addr.s6_addr, sizeof(l_hi));
+        l_subnet_key = (uint32_t)(l_hi >> 48);
+    } else if (a_addr->ss_family == AF_INET) {
+        if (((const struct sockaddr_in *)a_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+            return true;
+        l_subnet_key = ntohl(((const struct sockaddr_in *)a_addr)->sin_addr.s_addr) >> 16;
+    } else
         return true;
-    uint32_t l_subnet_key = ntohl(((const struct sockaddr_in *)a_addr)->sin_addr.s_addr) >> 16;
     return s_cli_rate_limit_check(l_subnet_key);
 }
 
 void dap_cli_server_backpressure_release(bool a_is_heavy) {
     atomic_fetch_sub(a_is_heavy ? &s_cli_inflight_heavy : &s_cli_inflight, 1);
+}
+
+// Release the slot this argument actually took: a local caller took none.
+static void s_cli_backpressure_release_arg(cli_cmd_arg_t *a_arg) {
+    if (a_arg && !a_arg->no_backpressure)
+        dap_cli_server_backpressure_release(a_arg->is_heavy);
+}
+
+bool dap_cli_server_ready_check(char *a_reason, size_t a_reason_size)
+{
+    if (a_reason && a_reason_size)
+        a_reason[0] = '\0';
+    dap_cli_server_ready_callback_t l_cb = (dap_cli_server_ready_callback_t)
+                                            (uintptr_t)atomic_load(&s_cli_ready_callback);
+    return l_cb ? l_cb(a_reason, a_reason_size) : true;
+}
+
+bool dap_cli_server_addr_is_loopback(const struct sockaddr_storage *a_addr)
+{
+    if (!a_addr)
+        return false;
+    if (a_addr->ss_family == AF_INET)
+        return ((const struct sockaddr_in *)a_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+#ifdef AF_INET6
+    if (a_addr->ss_family == AF_INET6)
+        return IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)a_addr)->sin6_addr);
+#endif
+    return false;
+}
+
+#ifdef DAP_OS_UNIX
+// A unix-socket peer is trusted only when its effective UID matches the node's own.
+// Previously every AF_UNIX peer skipped the restricted-command logic entirely, so any
+// local user who could reach the socket (created world-writable before the fix) could
+// run privileged CLI commands. When the credentials are unavailable the peer is untrusted.
+static bool s_cli_unix_peer_is_trusted(dap_events_socket_t *a_es)
+{
+    if (a_es->addr_storage.ss_family != AF_UNIX)
+        return false;
+    uid_t l_peer_uid = (uid_t)-1;
+    if (dap_net_socket_peer_uid(a_es->fd, &l_peer_uid) != 0) {
+        debug_if(s_cli_debug_more_cfg, L_WARNING, "Can't read the unix peer credentials, treating it as untrusted");
+        return false;
+    }
+    return l_peer_uid == getuid();
+}
+#endif
+
+char *dap_cli_server_cmd_list_json(const char **a_allowed_cmds, bool a_all_public)
+{
+    json_object *l_arr = json_object_new_array();
+    dap_return_val_if_fail(l_arr, NULL);
+    pthread_rwlock_rdlock(&s_cli_commands_rwlock);
+    dap_cli_cmd_t *l_cmd = NULL, *l_tmp = NULL;
+    HASH_ITER(hh, cli_commands, l_cmd, l_tmp) {
+        json_object *l_obj = json_object_new_object();
+        if (!l_obj)
+            continue;
+        json_object_object_add(l_obj, "name", json_object_new_string(l_cmd->name));
+        if (l_cmd->doc)
+            json_object_object_add(l_obj, "doc", json_object_new_string(l_cmd->doc));
+        json_object_object_add(l_obj, "public",
+                               json_object_new_boolean(a_all_public ||
+                                       (a_allowed_cmds && !!dap_str_find(a_allowed_cmds, l_cmd->name))));
+        json_object_array_add(l_arr, l_obj);
+    }
+    pthread_rwlock_unlock(&s_cli_commands_rwlock);
+    char *l_ret = dap_strdup(json_object_to_json_string(l_arr));
+    json_object_put(l_arr);
+    return l_ret;
+}
+
+void dap_cli_server_ready_callback_set(dap_cli_server_ready_callback_t a_callback) {
+    atomic_store(&s_cli_ready_callback, (void*)(uintptr_t)a_callback);
+}
+
+void dap_cli_cmd_reply_set_raw_json(char *a_json) {
+    DAP_DEL_Z(s_cli_reply_raw_json);
+    s_cli_reply_raw_json = a_json;
+}
+
+void dap_cli_cmd_reply_set_unavailable(unsigned a_retry_after_sec) {
+    s_cli_reply_unavailable_retry_after = a_retry_after_sec ? a_retry_after_sec : 1;
+}
+
+// "GET /health" on the CLI port: answered on the reactor thread, without an
+// executor slot or a backpressure slot, so a balancer can tell "node not
+// ready" (503) from "node busy" (429 on a real request) and from "node
+// dead" (no answer). Returns true if the request was a health probe.
+static bool s_cli_health_try_get(dap_events_socket_t *a_es) {
+    static const char l_probe[] = "GET /health";
+    if (a_es->buf_in_size < sizeof(l_probe) - 1 || memcmp(a_es->buf_in, l_probe, sizeof(l_probe) - 1))
+        return false;
+    char l_next = a_es->buf_in_size > sizeof(l_probe) - 1 ? (char)a_es->buf_in[sizeof(l_probe) - 1] : ' ';
+    if (l_next != ' ' && l_next != '?' && l_next != '\r' && l_next != '/')
+        return false;   // "/healthz" or any other path is not ours
+    char l_reason[128] = "";
+    dap_cli_server_ready_callback_t l_cb = (dap_cli_server_ready_callback_t)(uintptr_t)atomic_load(&s_cli_ready_callback);
+    bool l_ready = l_cb ? l_cb(l_reason, sizeof(l_reason)) : true;
+    for (char *l_p = l_reason; *l_p; ++l_p)     // keep the JSON body well-formed
+        if (*l_p == '"' || *l_p == '\\' || (unsigned char)*l_p < 0x20)
+            *l_p = ' ';
+    char l_body[384];
+    int l_body_len = snprintf(l_body, sizeof(l_body),
+                              "{\"status\":\"%s\",\"reason\":\"%s\",\"inflight\":%d,\"max_inflight\":%d,"
+                              "\"inflight_heavy\":%d,\"max_inflight_heavy\":%d}",
+                              l_ready ? "ok" : "unavailable", l_reason,
+                              atomic_load(&s_cli_inflight), s_cli_max_inflight,
+                              atomic_load(&s_cli_inflight_heavy), s_cli_max_inflight_heavy);
+    if (l_body_len < 0 || (size_t)l_body_len >= sizeof(l_body))
+        l_body_len = snprintf(l_body, sizeof(l_body), "{\"status\":\"%s\"}", l_ready ? "ok" : "unavailable");
+    dap_events_socket_write_f_unsafe(a_es, "HTTP/1.1 %s\r\n"
+                                     "Content-Type: application/json\r\n"
+                                     "Cache-Control: no-store\r\n"
+                                     "%s"
+                                     "Connection: close\r\n"
+                                     "Content-Length: %d\r\n\r\n%s",
+                                     l_ready ? "200 OK" : "503 Service Unavailable",
+                                     l_ready ? "" : "Retry-After: 5\r\n",
+                                     l_body_len, l_body);
+    return true;
 }
 
 DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg) {
@@ -479,6 +869,12 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         ++l_arg->status;
     }
     case 1: {
+        if (s_cli_health_try_get(a_es)) {
+            DAP_DELETE(l_arg);
+            a_es->buf_in_size = 0;
+            a_es->callbacks.arg = NULL;
+            return;
+        }
         if (dap_cli_http_docs_try_get(a_es, (void **)&l_arg)) {
             a_es->buf_in_size = 0;
             a_es->callbacks.arg = NULL;
@@ -507,7 +903,9 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         if ( a_es->buf_in_size < l_arg->buf_size + l_hdr_len )
             return;
 
-        bool l_is_loopback = ((struct sockaddr_in*)&a_es->addr_storage)->sin_addr.s_addr == htonl(INADDR_LOOPBACK);
+        // Family-aware loopback check (dap_cli_server_addr_is_loopback): the old blind cast to
+        // sockaddr_in treated an IPv6 ::1 caller as non-loopback (restricted + unrate-limited).
+        bool l_is_loopback = dap_cli_server_addr_is_loopback(&a_es->addr_storage);
 
         // Rate-limit by source /16 before any parsing: the check is O(1) and
         // needs no request body, so a flooding source pays a hash lookup
@@ -516,9 +914,11 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         // per-IP limiting alone would not have helped. Loopback and
         // unix-socket callers (local tooling, node-cli) bypass this — they
         // are not the threat model.
-        if (!l_is_loopback && a_es->addr_storage.ss_family == AF_INET) {
-            uint32_t l_subnet_key = ntohl(((struct sockaddr_in*)&a_es->addr_storage)->sin_addr.s_addr) >> 16;
-            if (!s_cli_rate_limit_check(l_subnet_key)) {
+        // The key is the end client: behind the reverse proxy the peer is loopback and
+        // would be exempt as "local tooling", which left the whole public API unlimited.
+        uint32_t l_subnet_key = s_cli_request_subnet_key(a_es, l_is_loopback);
+        {
+            if (l_subnet_key && !s_cli_rate_limit_check(l_subnet_key)) {
                 // Queue the response before signalling close. The reactor only
                 // honors a pending close once buf_out is empty/flushed; setting
                 // SIGNAL_CLOSE immediately after writing would prevent the
@@ -551,7 +951,7 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
 
         l_arg->restricted = !l_is_loopback
 #ifdef DAP_OS_UNIX
-            && a_es->addr_storage.ss_family != AF_UNIX
+            && !s_cli_unix_peer_is_trusted(a_es)
 #endif
             && !s_allowed_cmd_check_method(l_method);
 
@@ -561,7 +961,14 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         l_arg->es_uid = a_es->uuid;
         l_arg->time_start = dap_nanotime_now();
 
-        if (!dap_cli_server_backpressure_acquire_method(l_method, &l_arg->is_heavy)) {
+        l_arg->is_heavy = s_cmd_is_heavy_request(l_method, l_jobj);
+        // A local caller (loopback or unix socket) is the operator, not the flood:
+        // it neither takes an inflight slot nor gets "busy" while external requests
+        // occupy the pool. This is what made the node's own CLI answer 429 during
+        // public RPC load.
+        l_arg->no_backpressure = l_is_loopback
+                || (a_es->addr_storage.ss_family != AF_INET && a_es->addr_storage.ss_family != AF_INET6);
+        if (!l_arg->no_backpressure && !s_backpressure_acquire_class(l_arg->is_heavy)) {
             // Same deferred-close behavior as the rate-limit response above:
             // write_finished_callback closes the socket after the 429 is sent.
             dap_events_socket_write_f_unsafe(a_es, "HTTP/1.1 429 Too Many Requests\r\n"
@@ -573,9 +980,15 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
             return;
         }
 
-        if (s_cli_pool_ready)
-            s_cli_pool_enqueue(l_arg);
-        else {
+        if (s_cli_pool_ready) {
+            if (!s_cli_pool_enqueue(l_arg)) {
+                // Pool stopped between the admission gate and here (deinit):
+                // same cleanup as the dead-client skip - no reply, slot back.
+                s_cli_backpressure_release_arg(l_arg);
+                json_object_put(l_arg->jobj);
+                DAP_DELETE(l_arg);
+            }
+        } else {
             // Pool failed to start at init — legacy fallback: a one-shot
             // detached thread running the single job (it must NOT enter the
             // pool's blocking loop: deinit only stops jobs it knows about).
@@ -586,7 +999,7 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
             int l_rc = pthread_create(&l_tid, &attr, s_cli_cmd_exec, l_arg);
             if (l_rc) {
                 log_it(L_ERROR, "Can't create CLI command thread, error %d", l_rc);
-                dap_cli_server_backpressure_release(l_arg->is_heavy);
+                s_cli_backpressure_release_arg(l_arg);
                 json_object_put(l_arg->jobj);
                 DAP_DELETE(l_arg);
             }
@@ -637,8 +1050,22 @@ int dap_cli_server_init(bool a_debug_more, const char *a_cfg_section)
         return -2;
     }
     s_cli_version = dap_config_get_item_int32_default(g_config, a_cfg_section, "version", s_cli_version);
-    s_cli_max_inflight = dap_config_get_item_int32_default(g_config, a_cfg_section, "max_inflight", s_cli_max_inflight);
-    s_cli_max_inflight_heavy = dap_config_get_item_int32_default(g_config, a_cfg_section, "max_inflight_heavy", s_cli_max_inflight_heavy);
+    // Defaults scale with the CPUs actually available: the fixed 32/4 let a
+    // 4-vCPU RPC node run 32 concurrent ledger-scanning commands (every one
+    // of them faulting pages in), which is what pushed nodes into swap/IO
+    // collapse. ~2 regular commands per CPU, ~CPU/4 heavy ones, both bounded.
+    uint32_t l_cpus = dap_get_cpu_count();
+    if (!l_cpus)
+        l_cpus = 1;
+    int l_def_inflight = dap_max(4, dap_min(32, (int)l_cpus * 2));
+    int l_def_inflight_heavy = dap_max(1, dap_min(4, (int)l_cpus / 4));
+    s_cli_max_inflight = dap_config_get_item_int32_default(g_config, a_cfg_section, "max_inflight", l_def_inflight);
+    s_cli_max_inflight_heavy = dap_config_get_item_int32_default(g_config, a_cfg_section, "max_inflight_heavy", l_def_inflight_heavy);
+    if (s_cli_max_inflight < 1)
+        s_cli_max_inflight = 1;
+    if (s_cli_max_inflight_heavy < 1)
+        s_cli_max_inflight_heavy = 1;
+    s_cli_trusted_proxies_load(a_cfg_section);
     s_cli_rate_limit_enabled = dap_config_get_item_bool_default(g_config, a_cfg_section, "rate_limit", s_cli_rate_limit_enabled);
     s_cli_rate_limit_rps = dap_config_get_item_int32_default(g_config, a_cfg_section, "rate_limit_rps", s_cli_rate_limit_rps);
     s_cli_rate_limit_burst = dap_config_get_item_int32_default(g_config, a_cfg_section, "rate_limit_burst", s_cli_rate_limit_burst);
@@ -650,6 +1077,8 @@ int dap_cli_server_init(bool a_debug_more, const char *a_cfg_section)
     if (!s_cli_allowed_cmd_owned) {
         uint16_t l_allowed_count = 0;
         const char **l_allowed_cfg = dap_config_get_array_str(g_config, "cli-server", "allowed_cmd", &l_allowed_count);
+        if (!l_allowed_cfg || !*l_allowed_cfg)   // operator configs in the wild spell it with a dash
+            l_allowed_cfg = dap_config_get_array_str(g_config, "cli-server", "allowed-cmd", &l_allowed_count);
         if (l_allowed_cfg && *l_allowed_cfg) {
             // Non-array single value reports count 1 but is not an array
             size_t l_n = 0;
@@ -679,7 +1108,9 @@ int dap_cli_server_init(bool a_debug_more, const char *a_cfg_section)
     } else {
         s_cli_pool_shutdown = false;
         s_cli_pool_thread_count = 0;
-        int l_threads = s_cli_max_inflight > 0 ? s_cli_max_inflight : 1;
+        // Both classes run on this pool: size it for the sum, otherwise
+        // admitted regular requests queue behind running heavy ones.
+        int l_threads = s_cli_max_inflight + s_cli_max_inflight_heavy;
         if (l_threads > 128)
             l_threads = 128;
         s_cli_pool_threads = DAP_NEW_Z_COUNT(pthread_t, l_threads);
@@ -725,6 +1156,18 @@ void dap_cli_server_deinit()
         DAP_DEL_Z(s_cli_pool_threads);
         s_cli_pool_thread_count = 0;
         s_cli_pool_ready = false;
+        // The enqueue guard above makes a leak impossible; drain anyway so a
+        // stale entry can never be picked up by a re-created pool (tests re-init).
+        pthread_mutex_lock(&s_cli_pool_lock);
+        while (s_cli_pool_head) {
+            cli_cmd_arg_t *l_arg = s_cli_pool_head;
+            s_cli_pool_head = l_arg->next;
+            s_cli_backpressure_release_arg(l_arg);
+            json_object_put(l_arg->jobj);
+            DAP_DELETE(l_arg);
+        }
+        s_cli_pool_tail = NULL;
+        pthread_mutex_unlock(&s_cli_pool_lock);
     }
     dap_server_delete(s_cli_server);
     for (int i = 0; i < DAP_CLI_RATE_SHARDS; ++i) {
@@ -899,6 +1342,7 @@ static void s_json_cmds_build(void) {
             "remove",
             "gdb_import",
             "stats",
+            "chain",
             "print_log",
             "stake_lock",
             "exec_cmd",
@@ -1056,6 +1500,23 @@ void dap_cli_server_cmd_flags_set(const char *a_name, uint32_t a_flags)
 }
 
 /**
+ * @brief dap_cli_server_cmd_heavy_check_set
+ * Per-subcommand cost classifier for a command (see
+ * dap_cli_server_cmd_heavy_check_t); NULL restores flag-only classification.
+ */
+void dap_cli_server_cmd_heavy_check_set(const char *a_name, dap_cli_server_cmd_heavy_check_t a_check)
+{
+    if (!a_name)
+        return;
+    pthread_rwlock_wrlock(&s_cli_commands_rwlock);
+    dap_cli_cmd_t *l_cmd_item = NULL;
+    HASH_FIND_STR(cli_commands, a_name, l_cmd_item);
+    if (l_cmd_item)
+        l_cmd_item->heavy_check = a_check;
+    pthread_rwlock_unlock(&s_cli_commands_rwlock);
+}
+
+/**
  * @brief dap_cli_server_cmd_get_first
  * @return
  */
@@ -1116,9 +1577,16 @@ dap_cli_cmd_t *dap_cli_server_cmd_find_by_alias(const char *a_alias, char **a_ap
     return l_alias->standard_command;
 }
 
-static void s_cli_pool_enqueue(cli_cmd_arg_t *a_arg) {
+static bool s_cli_pool_enqueue(cli_cmd_arg_t *a_arg) {
     a_arg->next = NULL;
     pthread_mutex_lock(&s_cli_pool_lock);
+    if (s_cli_pool_shutdown) {
+        // deinit race: workers may already be joined while the reactor still
+        // delivers a read event. A queued job nobody drains would leak the arg,
+        // its parsed body and the inflight slot (the latter survives re-init).
+        pthread_mutex_unlock(&s_cli_pool_lock);
+        return false;
+    }
     if (s_cli_pool_tail)
         s_cli_pool_tail->next = a_arg;
     else
@@ -1126,6 +1594,7 @@ static void s_cli_pool_enqueue(cli_cmd_arg_t *a_arg) {
     s_cli_pool_tail = a_arg;
     pthread_cond_signal(&s_cli_pool_cond);
     pthread_mutex_unlock(&s_cli_pool_lock);
+    return true;
 }
 
 static void *s_cli_pool_worker(void UNUSED_ARG *a_arg) {
@@ -1157,7 +1626,7 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
     // fixes). No output is produced or sent in that case.
     if (!s_cli_live_client_check(l_arg->es_uid)) {
         debug_if(s_debug_cli, L_INFO, "Client for es "DAP_FORMAT_ESOCKET_UUID" disconnected before command execution, skipping", l_arg->es_uid);
-        dap_cli_server_backpressure_release(l_arg->is_heavy);
+        s_cli_backpressure_release_arg(l_arg);
         json_object_put(l_arg->jobj);
         DAP_DELETE(l_arg);
         return;
@@ -1169,14 +1638,17 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
     // history/OHLCV, ledger UTXO scans, block dump/list, tx_history -all)
     // without threading a uuid parameter through every call in between.
     s_cli_cmd_current_client_uuid = l_arg->es_uid;
+    s_cli_reply_unavailable_retry_after = 0;
     char    *l_ret = s_cli_cmd_exec_ex(l_arg->jobj, l_arg->restricted);   /* consumes l_arg->jobj */
     l_arg->jobj = NULL;
     s_cli_cmd_current_client_uuid = 0;
+    unsigned l_retry_after = s_cli_reply_unavailable_retry_after;
+    s_cli_reply_unavailable_retry_after = 0;
     if (!l_ret) {
         // The request builder rejected the body (no "method", OOM): there is
         // no reply to frame, and treating the NULL as a body used to crash on
         // dap_strlen(). Release the slot and the client keeps its socket.
-        dap_cli_server_backpressure_release(l_arg->is_heavy);
+        s_cli_backpressure_release_arg(l_arg);
         DAP_DELETE(l_arg);
         return;
     }
@@ -1184,17 +1656,23 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
     // with dap_strdup_printf("%s") used to copy the whole body again — for
     // MB-sized replies that is the single largest memcpy on the reply path.
     size_t l_body_len = dap_strlen(l_ret);
-    char l_hdr[512];
+    char l_status[96];
+    if (l_retry_after)
+        snprintf(l_status, sizeof(l_status), "503 Service Unavailable\r\nRetry-After: %u", l_retry_after);
+    else
+        snprintf(l_status, sizeof(l_status), "200 OK");
+    char l_hdr[576];
+    // No CORS headers here on purpose: the CLI port fully trusts loopback/unix
+    // callers, so a wildcard Access-Control-Allow-Origin would let any web page
+    // opened on the node host drive the RPC via fetch() and read the replies.
     int l_hdr_len = snprintf(l_hdr, sizeof(l_hdr),
-                             "HTTP/1.1 200 OK\r\n"
+                             "HTTP/1.1 %s\r\n"
                              "Content-Length: %zu\r\n"
                              "Content-Type: application/json\r\n"
-                             "Access-Control-Allow-Origin: *\r\n"
-                             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                             "Access-Control-Allow-Headers: Content-Type\r\n"
                              "Processing-Time: %"DAP_UINT64_FORMAT_U"\r\n"
                              "Node-Type: %s\r\n"
                              "Node-Version: %s\r\n\r\n",
+                             l_status,
                              l_body_len,
                              (uint64_t)(dap_nanotime_now() - l_arg->time_start),
                              s_cli_node_type_public ? "Public" : "Private",
@@ -1210,7 +1688,7 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
             log_it(L_CRITICAL, "%s", c_error_memory_alloc);
     }
     DAP_DELETE(l_ret);
-    dap_cli_server_backpressure_release(l_arg->is_heavy);
+    s_cli_backpressure_release_arg(l_arg);
     // TODO: pagination
     DAP_DELETE(l_arg);
 }
@@ -1223,6 +1701,7 @@ static void *s_cli_cmd_exec(void *a_arg) {
 static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
 {
     // Any leftover state from a previous command on this executor thread
+    DAP_DEL_Z(s_cli_reply_raw_json);
     s_cli_reply_stream_take();
     // Takes ownership of a_jobj: the request builder frees the tree on every
     // exit path (it was parsed once in s_cli_cmd_schedule and handed over).
@@ -1257,18 +1736,24 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
     } else {
         if(l_cmd->overrides.log_cmd_call)
             l_cmd->overrides.log_cmd_call(str_cmd);
-        else {
+        else if (s_cli_debug_more_cfg) {
+            // The masked copy exists only for the debug line above: building it for every
+            // request (strdup + scan) was pure overhead when debug logging was off.
             char *l_str_cmd = dap_strdup(str_cmd);
             char *l_ptr = strstr(l_str_cmd, "-password");
             if (l_ptr) {
-                l_ptr += 10;
+                // "-password" is 9 chars; skip it and one optional delimiter.
+                // The old +=10 could jump past the NUL of a command ending with
+                // a bare "-password" and then write '*' out of bounds.
+                l_ptr += strlen("-password");
+                if (l_ptr[0] == ' ' || l_ptr[0] == '=')
+                    l_ptr++;
                 while(l_ptr[0] != '\0' && l_ptr[0] != ';') {
                     *l_ptr = '*';
                     l_ptr +=1;
                 }
             }
-            debug_if( s_cli_debug_more_cfg,
-                      L_DEBUG, "execute command=%s", l_str_cmd );
+            log_it( L_DEBUG, "execute command=%s", l_str_cmd );
             DAP_DELETE(l_str_cmd);
         }
 
@@ -1285,10 +1770,10 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
             if (l_append_cmd) {
                 l_argc++;
                 char **al_argv = DAP_NEW_Z_COUNT(char*, l_argc + 1);
-                al_argv[1] = l_ncmd;
-                al_argv[1] = l_append_cmd;
-                for (int i = 1; i < l_argc; i++)
-                    al_argv[i + 1] = l_argv[i];
+                al_argv[0] = l_ncmd;       // argv[0] must carry the command name
+                al_argv[1] = l_append_cmd;  // the alias addition comes right after it
+                for (int i = 2; i < l_argc; i++)
+                    al_argv[i] = l_argv[i - 1];
                 DAP_DEL_Z(l_argv);
                 l_argv = al_argv;
             }
@@ -1327,6 +1812,19 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
     } else
         reply_body = str_reply;
 
+    // Raw-result channel: the command handed over a ready JSON result (a serialized cache hit)
+    // - embed it verbatim instead of serializing a tree that would be byte-identical.
+    if (s_cli_reply_raw_json) {
+        char *l_raw = s_cli_reply_raw_json;
+        s_cli_reply_raw_json = NULL;
+        char *l_env = dap_strdup_printf("{\"type\":%d,\"result\":%s,\"id\":%" DAP_UINT64_FORMAT_U ",\"version\":%d}",
+                                        TYPE_RESPONSE_JSON, l_raw, request->id, request->version);
+        DAP_DELETE(l_raw);
+        json_object_put(l_json_arr_reply);
+        dap_json_rpc_request_free(request);
+        return l_env ? l_env : dap_strdup("Error");
+    }
+
     // Streaming command: the result array was serialized row by row (see
     // dap_cli_cmd_reply_add) - wrap the ready fragment as raw JSON, without
     // ever materializing the row objects as a tree.
@@ -1351,12 +1849,11 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
                 dap_string_append(l_sb, l_stream_result + 1);   // skip the stream's own '['
                 // On any failure above keep the plain stream: a lost prefix
                 // entry is better than a malformed body or a double free.
-                char *l_merged = l_sb->str ? dap_strdup(l_sb->str) : NULL;
+                char *l_merged = dap_string_free(l_sb, false);
                 if (l_merged) {
                     DAP_DELETE(l_stream_result);
                     l_final = l_merged;
                 }
-                DAP_DELETE(l_sb);
             }
         }
         char *l_env = dap_strdup_printf("{\"type\":%d,\"result\":%s,\"id\":%" DAP_UINT64_FORMAT_U ",\"version\":%d}",
@@ -1378,6 +1875,20 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
     return response_string ? response_string : dap_strdup("Error");
 }
 
+char *dap_cli_cmd_exec_json(json_object *a_jobj)
+{
+    // Executor for entry points that parse the body once (plain RPC service, signed /exec_cmd
+    // after decode): the tree is consumed here. Unrestricted - the caller did its own access
+    // control, like the signed path's signature check.
+    if (!a_jobj)
+        return NULL;
+    char *l_ret = s_cli_cmd_exec_ex(a_jobj, false);
+    // No HTTP status to carry it on this path (the JSON body already tells
+    // the caller); don't let it leak into the next command on this thread.
+    s_cli_reply_unavailable_retry_after = 0;
+    return l_ret;
+}
+
 DAP_INLINE char *dap_cli_cmd_exec(char *a_req_str)
 {
     // External callers (signed /exec_cmd, tests) only have the raw body —
@@ -1388,7 +1899,7 @@ DAP_INLINE char *dap_cli_cmd_exec(char *a_req_str)
     json_object *l_jobj = json_tokener_parse_verbose(a_req_str, &jterr);
     if (jterr != json_tokener_success || !l_jobj)
         return NULL;
-    return s_cli_cmd_exec_ex(l_jobj, false);
+    return dap_cli_cmd_exec_json(l_jobj);
 }
 
 DAP_INLINE int dap_cli_server_get_version()
