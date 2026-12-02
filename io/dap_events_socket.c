@@ -339,7 +339,9 @@ dap_events_socket_t *dap_events_socket_wrap_no_add( SOCKET a_sock, dap_events_so
     l_es->buf_in_size_max = DAP_EVENTS_SOCKET_BUF_SIZE;
     l_es->buf_out_size_max = DAP_EVENTS_SOCKET_BUF_SIZE;
 
-    l_es->buf_in     = a_callbacks->timer_callback ? NULL : DAP_NEW_Z_SIZE(byte_t, l_es->buf_in_size_max);
+    // +1 byte: the reactor keeps buf_in NUL-terminated for string-function consumers
+    // (strstr/strlen/log %s) — see the terminator writes in dap_context.c
+    l_es->buf_in     = a_callbacks->timer_callback ? NULL : DAP_NEW_Z_SIZE(byte_t, l_es->buf_in_size_max + 1);
     l_es->buf_out    = a_callbacks->timer_callback ? NULL : DAP_NEW_Z_SIZE(byte_t, l_es->buf_out_size_max);
 
 #ifdef   DAP_SYS_DEBUG
@@ -2034,6 +2036,10 @@ void dap_events_socket_set_buf_out_max(size_t a_bytes) {
     s_events_socket_buf_out_max = a_bytes;
 }
 
+size_t dap_events_socket_get_buf_out_max(void) {
+    return s_events_socket_buf_out_max;
+}
+
 static inline byte_t *s_events_socket_ensure_buf_space(dap_events_socket_t *a_es, size_t a_required_size)
 {
     static const size_t l_basic_buf_size = DAP_EVENTS_SOCKET_BUF_LIMIT / 4;
@@ -2046,9 +2052,15 @@ static inline byte_t *s_events_socket_ensure_buf_space(dap_events_socket_t *a_es
             return NULL;
         }
         if (l_new_size > s_events_socket_buf_out_max) {
-            log_it(L_WARNING, "Socket %"DAP_FORMAT_SOCKET": refusing to grow output buffer past %zu bytes (needed %zu), "
-                               "peer too slow or reply too large", a_es->fd, s_events_socket_buf_out_max, l_new_size);
-            return NULL;
+            // Room for a smaller step can still exist: a single write may need
+            // a buffer of up to the cap itself.
+            l_new_size = a_es->buf_out_size + a_required_size;
+            if (l_new_size > s_events_socket_buf_out_max) {
+                log_it(L_WARNING, "Socket %"DAP_FORMAT_SOCKET": refusing to grow output buffer past %zu bytes (needed %zu), "
+                                   "peer too slow or reply too large", a_es->fd, s_events_socket_buf_out_max, l_new_size);
+                return NULL;
+            }
+            l_new_size = s_events_socket_buf_out_max;
         }
         a_es->buf_out_size_max = l_new_size;
         if (!(l_buf_out = DAP_REALLOC(a_es->buf_out, a_es->buf_out_size_max))) {
@@ -2181,7 +2193,8 @@ size_t dap_events_socket_pop_from_buf_in(dap_events_socket_t *a_es, void *a_data
         memcpy(a_data, a_es->buf_in, a_es->buf_in_size);
         a_data_size = a_es->buf_in_size;
         a_es->buf_in_size = 0;
-    }    
+    }
+    a_es->buf_in[a_es->buf_in_size] = '\0'; // keep buf_in NUL-terminated for string consumers
     return a_data_size;
 }
 
@@ -2202,6 +2215,7 @@ void dap_events_socket_shrink_buf_in(dap_events_socket_t * a_es, size_t shrink_s
         //log_it(WARNING,"Shrinking size of input buffer on amount bigger than actual buffer's size");
         a_es->buf_in_size = 0;
     }
+    a_es->buf_in[a_es->buf_in_size] = '\0'; // keep buf_in NUL-terminated for string consumers
 }
 
 

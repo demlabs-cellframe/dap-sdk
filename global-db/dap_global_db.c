@@ -26,6 +26,8 @@
 #include "dap_strfuncs.h"
 #include "dap_file_utils.h"
 #include "dap_time.h"
+#include <time.h>
+#include <stdatomic.h>
 #include "dap_context.h"
 #include "dap_worker.h"
 #include "dap_cert.h"
@@ -72,6 +74,18 @@ struct queue_io_msg{
     };
     // Custom argument passed to the callback
     void *callback_arg;
+    // Addressing fields, shared by every opcode that names a record. They live outside the
+    // opcode payload union on purpose: on 32-bit ABIs pointers shrink to 4 bytes while uint64_t
+    // keeps 8-byte alignment, so the arms no longer share the 64-bit offsets - a payload field
+    // of one arm silently aliased an addressing field of another. That is exactly how a GET_ALL
+    // request used to lose its group name: `last_hash` (bytes 8..15) overwrote `group`
+    // (offset 12 on 32-bit), the worker then asked for a group that was never named and every
+    // read came back empty. Only 64-bit builds were unaffected.
+    void *value;            // Value for single request
+    size_t value_length;
+    bool value_is_pinned;
+    char *group;            // Group
+    char *key;              // Key
     union {
         struct { // Get all request
             dap_global_db_driver_hash_t last_hash;
@@ -82,17 +96,11 @@ struct queue_io_msg{
         struct { // Raw set request
             dap_store_obj_t *values_raw;
             uint64_t values_raw_total;
+            bool sign_if_unsigned;  // Objects without a signature get one on the worker thread
         };
         struct { // Set multiply zero-copy
             dap_global_db_obj_t *values;
             uint64_t values_count;
-        };
-        struct { // Value for singe request
-            void *value;
-            size_t value_length;
-            bool value_is_pinned;
-            char *group;  // Group
-            char *key; // Key
         };
     };
     dap_global_db_instance_t *dbi;
@@ -136,6 +144,8 @@ static const char *s_msg_opcode_to_str(enum queue_io_msg_opcode a_opcode);
 
 // Queue i/o processing callback
 static bool s_queue_io_callback(void *a_arg);
+static int s_io_msg_enqueue(struct queue_io_msg *a_msg);
+static void s_io_queue_drain(uint32_t a_timeout_ms);
 
 // Queue i/o message processing functions
 static void s_msg_opcode_get(struct queue_io_msg * a_msg);
@@ -270,6 +280,9 @@ inline dap_global_db_instance_t *dap_global_db_instance_get_default()
  * @brief dap_global_db_deinit, after fix ticket 9030 need add dap_global_db_instance_deinit()
  */
 void dap_global_db_deinit() {
+    // Let queued writes reach the driver before it is closed (bounded wait;
+    // a stuck queue must not hang shutdown forever).
+    s_io_queue_drain(10000);
     dap_global_db_clean_deinit();
     // CRITICAL: cluster_deinit MUST be called BEFORE instance_deinit
     // because cluster_deinit accesses instance memory that instance_deinit will free
@@ -535,7 +548,7 @@ int dap_global_db_get(const char * a_group, const char *a_key, dap_global_db_cal
     l_msg->callback_result = a_callback;
     l_msg->callback_arg = a_arg;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -608,7 +621,7 @@ int dap_global_db_get_raw(const char *a_group, const char *a_key, dap_global_db_
     l_msg->callback_result_raw = a_callback;
     l_msg->callback_arg = a_arg;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -678,7 +691,7 @@ int dap_global_db_get_del_ts(const char *a_group, const char *a_key, dap_global_
     l_msg->callback_result = a_callback;
     l_msg->callback_arg = a_arg;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get_del_ts request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -759,7 +772,7 @@ int dap_global_db_get_last(const char * a_group, dap_global_db_callback_result_t
     l_msg->callback_arg = a_arg;
     l_msg->callback_result = a_callback;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get_last request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -823,7 +836,7 @@ int dap_global_db_get_last_raw(const char * a_group, dap_global_db_callback_resu
     l_msg->callback_arg = a_arg;
     l_msg->callback_result_raw = a_callback;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get_last request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -850,7 +863,14 @@ static void s_msg_opcode_get_last_raw(struct queue_io_msg * a_msg)
 
 dap_global_db_obj_t *dap_global_db_get_all_sync(const char *a_group, size_t *a_objs_count)
 {
-    dap_return_val_if_fail(s_dbi && a_group, NULL);
+    // Spelled out instead of dap_return_val_if_fail: a caller passing nothing (or calling before
+    // the instance exists) otherwise shows up as an empty result, which is hard to tell apart
+    // from an empty group.
+    if (!s_dbi || !a_group) {
+        log_it(L_WARNING, "dap_global_db_get_all_sync: invalid arguments (instance %p, group %p)",
+               (void *)s_dbi, (const void *)a_group);
+        return NULL;
+    }
     size_t l_values_count = 0;
     dap_store_obj_t *l_store_objs = dap_global_db_driver_read(a_group, 0, &l_values_count, false);
     debug_if(g_dap_global_db_debug_more, L_DEBUG,
@@ -886,7 +906,7 @@ int dap_global_db_get_all(const char *a_group, size_t a_results_page_size, dap_g
     l_msg->values_page_size = a_results_page_size;
     l_msg->last_hash = c_dap_global_db_driver_hash_blank;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
 
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get_all request, code %d", l_ret);
@@ -985,7 +1005,7 @@ int dap_global_db_get_all_raw(const char *a_group, size_t a_results_page_size, d
     l_msg->callback_results_raw = a_callback;
     l_msg->last_hash = c_dap_global_db_driver_hash_blank;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec get_all_raw request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1071,8 +1091,13 @@ static int s_set_sync_with_ts(dap_global_db_instance_t *a_dbi, const char *a_gro
  * @param a_pin_value
  * @return
  */
+// Storage-full rejection helper (rate-limited), defined below
+static int dap_global_db_storage_full_reject(const char *a_group, const char *a_key);
+
 int dap_global_db_set_sync(const char *a_group, const char *a_key, const void *a_value, const size_t a_value_length, bool a_pin_value)
 {
+    if (dap_global_db_driver_storage_full())
+        return dap_global_db_storage_full_reject(a_group, a_key);
     dap_return_val_if_fail(s_dbi && a_group && a_key, DAP_GLOBAL_DB_RC_ERROR);
     return s_set_sync_with_ts(s_dbi, a_group, a_key, a_value,
                                 a_value_length, a_pin_value, dap_nanotime_now());
@@ -1089,8 +1114,30 @@ int dap_global_db_set_sync(const char *a_group, const char *a_key, const void *a
  * @param a_arg Argument passed to the callback
  * @return 0 if success, error code if not
  */
+// Rate-limited rejection helper for the storage-capacity latch: one log line
+// per second max, everything else just gets the failure code.
+static int dap_global_db_storage_full_reject(const char *a_group, const char *a_key)
+{
+    static _Atomic(int64_t) s_last_logged = 0;
+    int64_t l_now = (int64_t)time(NULL);
+    int64_t l_prev = atomic_load(&s_last_logged);
+    if (l_prev == 0 || l_now - l_prev >= 1) {
+        int64_t l_expected = l_prev;
+        if (atomic_compare_exchange_strong(&s_last_logged, &l_expected, l_now))
+            log_it(L_WARNING, "GlobalDB write dropped (storage full)%s%s%s%s",
+                   a_group ? ", group " : "", a_group ? a_group : "",
+                   a_key ? ", key " : "", a_key ? a_key : "");
+    }
+    return DAP_GLOBAL_DB_RC_STORAGE_FULL;
+}
+
 int dap_global_db_set(const char * a_group, const char *a_key, const void * a_value, const size_t a_value_length, bool a_pin_value, dap_global_db_callback_result_t a_callback, void *a_arg)
 {
+    // Storage-capacity latch: while the backend is over its hard limit every write is doomed;
+    // dropping it here avoids the per-event retry storm (log flood + queue churn) — see
+    // dap_global_db_driver_storage_full_set(). Reads are unaffected.
+    if (dap_global_db_driver_storage_full())
+        return dap_global_db_storage_full_reject(a_group, a_key);
     dap_return_val_if_fail(s_dbi && a_group && a_key, DAP_GLOBAL_DB_RC_ERROR);
     struct queue_io_msg *l_msg = DAP_NEW_Z_RET_VAL_IF_FAIL(struct queue_io_msg, DAP_GLOBAL_DB_RC_CRITICAL);
     l_msg->dbi = s_dbi;
@@ -1115,7 +1162,7 @@ int dap_global_db_set(const char * a_group, const char *a_key, const void * a_va
     l_msg->callback_arg = a_arg;
     l_msg->callback_result = a_callback;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec set request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1147,7 +1194,8 @@ static void s_msg_opcode_set(struct queue_io_msg * a_msg)
 
 /* *** Set_raw functions group *** */
 
-int s_db_set_raw_sync(dap_global_db_instance_t *a_dbi, dap_store_obj_t *a_store_objs, size_t a_store_objs_count)
+int s_db_set_raw_sync(dap_global_db_instance_t *a_dbi, dap_store_obj_t *a_store_objs, size_t a_store_objs_count,
+                      bool a_report_failures)
 {
     int l_ret = DAP_GLOBAL_DB_RC_ERROR;
     bool l_in_txn = a_store_objs_count > 1;
@@ -1162,8 +1210,18 @@ int s_db_set_raw_sync(dap_global_db_instance_t *a_dbi, dap_store_obj_t *a_store_
     dap_list_t *l_deferred_notifies = NULL;
     for (size_t i = 0; i < a_store_objs_count; i++) {
         l_ret = s_store_obj_apply(a_dbi, a_store_objs + i, l_in_txn ? &l_deferred_notifies : NULL);
-        if (l_ret)
-            debug_if(g_dap_global_db_debug_more, L_ERROR, "Can't save raw gdb data to %s/%s, code %d", (a_store_objs + i)->group, (a_store_objs + i)->key, l_ret);
+        if (l_ret) {
+            // A rejected object is a record silently lost for the caller (the raw path returns
+            // no per-object result), so report it loudly when the caller asked for that.
+            // -12/-17/-18 are the regular "this exact object / a newer one is already stored"
+            // outcomes of the dedup-by-timestamp check, not a failure.
+            if (a_report_failures && l_ret != -12 && l_ret != -17 && l_ret != -18)
+                log_it(L_WARNING, "Can't save raw gdb data to %s/%s, code %d",
+                       (a_store_objs + i)->group, (a_store_objs + i)->key, l_ret);
+            else
+                debug_if(g_dap_global_db_debug_more, L_ERROR, "Can't save raw gdb data to %s/%s, code %d",
+                         (a_store_objs + i)->group, (a_store_objs + i)->key, l_ret);
+        }
     }
     if (l_in_txn)
         dap_global_db_driver_txn_end(!l_ret);
@@ -1180,8 +1238,14 @@ int s_db_set_raw_sync(dap_global_db_instance_t *a_dbi, dap_store_obj_t *a_store_
 
 int dap_global_db_set_raw_sync(dap_store_obj_t *a_store_objs, size_t a_store_objs_count)
 {
+    // Storage-capacity latch (see dap_global_db_set): the synchronous raw path
+    // has no queue in front of it, so without this check every caller keeps
+    // hitting the full map with per-object error logs.
+    if (dap_global_db_driver_storage_full())
+        return dap_global_db_storage_full_reject(a_store_objs ? a_store_objs[0].group : NULL,
+                                                 a_store_objs ? a_store_objs[0].key : NULL);
     dap_return_val_if_fail(s_dbi && a_store_objs && a_store_objs_count, DAP_GLOBAL_DB_RC_ERROR);
-    return s_db_set_raw_sync(s_dbi, a_store_objs, a_store_objs_count);
+    return s_db_set_raw_sync(s_dbi, a_store_objs, a_store_objs_count, false);
 }
 
 /**
@@ -1192,14 +1256,20 @@ int dap_global_db_set_raw_sync(dap_store_obj_t *a_store_objs, size_t a_store_obj
  * @param a_arg
  * @return
  */
-int dap_global_db_set_raw(dap_store_obj_t *a_store_objs, size_t a_store_objs_count, dap_global_db_callback_results_raw_t a_callback, void *a_arg)
+static int s_set_raw_async(dap_store_obj_t *a_store_objs, size_t a_store_objs_count,
+                           dap_global_db_callback_results_raw_t a_callback, void *a_arg,
+                           bool a_sign_if_unsigned)
 {
+    if (dap_global_db_driver_storage_full())
+        return dap_global_db_storage_full_reject(a_store_objs ? a_store_objs[0].group : NULL,
+                                                 a_store_objs ? a_store_objs[0].key : NULL);
     dap_return_val_if_fail(s_dbi && a_store_objs && a_store_objs_count, DAP_GLOBAL_DB_RC_ERROR);
     struct queue_io_msg *l_msg = DAP_NEW_Z_RET_VAL_IF_FAIL(struct queue_io_msg, DAP_GLOBAL_DB_RC_CRITICAL);
     l_msg->dbi = s_dbi;
     l_msg->opcode = MSG_OPCODE_SET_RAW;
     l_msg->callback_arg = a_arg;
     l_msg->callback_results_raw = a_callback;
+    l_msg->sign_if_unsigned = a_sign_if_unsigned;
 
     l_msg->values_raw = dap_store_obj_copy(a_store_objs, a_store_objs_count);
     if (!l_msg->values_raw) {
@@ -1209,7 +1279,7 @@ int dap_global_db_set_raw(dap_store_obj_t *a_store_objs, size_t a_store_objs_cou
     }
     l_msg->values_raw_total = a_store_objs_count;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec set_raw request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1217,7 +1287,16 @@ int dap_global_db_set_raw(dap_store_obj_t *a_store_objs, size_t a_store_objs_cou
     } else
         debug_if(g_dap_global_db_debug_more, L_DEBUG, "Have sent set_raw request for %zu objects", a_store_objs_count);
     return l_ret;
+}
 
+int dap_global_db_set_raw(dap_store_obj_t *a_store_objs, size_t a_store_objs_count, dap_global_db_callback_results_raw_t a_callback, void *a_arg)
+{
+    return s_set_raw_async(a_store_objs, a_store_objs_count, a_callback, a_arg, false);
+}
+
+int dap_global_db_set_raw_signed(dap_store_obj_t *a_store_objs, size_t a_store_objs_count, dap_global_db_callback_results_raw_t a_callback, void *a_arg)
+{
+    return s_set_raw_async(a_store_objs, a_store_objs_count, a_callback, a_arg, true);
 }
 
 /**
@@ -1228,8 +1307,35 @@ int dap_global_db_set_raw(dap_store_obj_t *a_store_objs, size_t a_store_objs_cou
 static void s_msg_opcode_set_raw(struct queue_io_msg * a_msg)
 {
     int l_ret = -1;
-    if (a_msg->values_raw_total > 0)
-        l_ret = s_db_set_raw_sync(a_msg->dbi, a_msg->values_raw, a_msg->values_raw_total);
+    // Storage-capacity latch: messages queued before the latch was set still
+    // carry thousands of doomed writes (the ledger replay enqueues one tx-cache
+    // write per block). Rejecting them here keeps the backlog drain cheap -
+    // one rate-limited log line per second - instead of hammering the full map
+    // with per-object put attempts and three error lines each.
+    if (dap_global_db_driver_storage_full()) {
+        l_ret = dap_global_db_storage_full_reject(a_msg->values_raw ? a_msg->values_raw[0].group : NULL,
+                                                  a_msg->values_raw ? a_msg->values_raw[0].key : NULL);
+    } else if (a_msg->values_raw_total > 0) {
+        if (a_msg->sign_if_unsigned) {
+            // Records of local caches are handed over unsigned: signing them on the writer's
+            // hot path is exactly what set_raw() exists to avoid, but the cluster role check in
+            // s_store_obj_apply() rejects records without a sign. Sign them here, on the GDB
+            // worker thread, with the instance key - the signer is this node, a ROOT member of
+            // the local cluster these caches live in.
+            for (size_t i = 0; i < a_msg->values_raw_total; ++i) {
+                dap_store_obj_t *l_obj = a_msg->values_raw + i;
+                if (l_obj->sign)
+                    continue;
+                l_obj->sign = dap_store_obj_sign(l_obj, a_msg->dbi->signing_key, &l_obj->crc);
+                if (!l_obj->sign) {
+                    log_it(L_ERROR, "Can't sign local gdb object, group %s, key %s", l_obj->group, l_obj->key);
+                    break;
+                }
+            }
+        }
+        l_ret = s_db_set_raw_sync(a_msg->dbi, a_msg->values_raw, a_msg->values_raw_total,
+                                  a_msg->sign_if_unsigned);
+    }
     if (a_msg->callback_results_raw)
         a_msg->callback_results_raw(a_msg->dbi,
                                     l_ret == 0 ? DAP_GLOBAL_DB_RC_SUCCESS : DAP_GLOBAL_DB_RC_ERROR,
@@ -1250,6 +1356,11 @@ static void s_msg_opcode_set_raw(struct queue_io_msg * a_msg)
  */
 int dap_global_db_set_multiple_zc(const char *a_group, dap_global_db_obj_t *a_values, size_t a_values_count, dap_global_db_callback_results_t a_callback, void *a_arg)
 {
+    // Storage-capacity latch (see dap_global_db_set): the mempool massive-write path
+    // feeds chain datums - without this check every queued TX batch would retry
+    // against a full map with per-item error logs.
+    if (dap_global_db_driver_storage_full())
+        return dap_global_db_storage_full_reject(a_group, a_values ? a_values[0].key : NULL);
     dap_return_val_if_fail(s_dbi && a_group && a_values && a_values_count, DAP_GLOBAL_DB_RC_ERROR);
     struct queue_io_msg *l_msg = DAP_NEW_Z_RET_VAL_IF_FAIL(struct queue_io_msg, DAP_GLOBAL_DB_RC_CRITICAL);
     l_msg->dbi = s_dbi;
@@ -1266,7 +1377,7 @@ int dap_global_db_set_multiple_zc(const char *a_group, dap_global_db_obj_t *a_va
     l_msg->callback_arg = a_arg;
     l_msg->callback_results = a_callback;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec set_multiple request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1364,7 +1475,7 @@ int s_db_object_pin(const char *a_group, const char *a_key, dap_global_db_callba
     debug_if(g_dap_global_db_debug_more, L_DEBUG, "%s \"%s\" group \"%s\" key from pinned groups",
                                                     a_pin ? "Add" : "Remove", a_group, a_key);
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec %s request, code %d", a_pin ? "pin" : "unpin", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1494,7 +1605,7 @@ int dap_global_db_del_ex(const char * a_group, const char *a_key, const void * a
         l_msg->value_length = a_value_len;
     }
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec del request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1578,7 +1689,7 @@ int dap_global_db_flush(dap_global_db_callback_result_t a_callback, void * a_arg
     l_msg->callback_arg = a_arg;
     l_msg->callback_result = a_callback;
 
-    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, l_msg);
+    int l_ret = s_io_msg_enqueue(l_msg);
     if (l_ret != 0) {
         log_it(L_ERROR, "Can't exec flush request, code %d", l_ret);
         s_queue_io_msg_delete(l_msg);
@@ -1687,6 +1798,36 @@ static const char *s_msg_opcode_to_str(enum queue_io_msg_opcode a_opcode)
  * @param a_es
  * @param a_arg
  */
+// Depth of queued-but-unfinished GlobalDB I/O messages. Every enqueue goes
+// through s_io_msg_enqueue() and every final completion decrements it, so
+// dap_global_db_deinit() can drain the queue before the storage driver is
+// closed - previously pending writes simply crashed against (or were lost
+// with) a dead driver when the process finished while they were in flight.
+static _Atomic(uint32_t) s_gdb_io_depth = 0;
+
+static int s_io_msg_enqueue(struct queue_io_msg *a_msg)
+{
+    atomic_fetch_add(&s_gdb_io_depth, 1);
+    int l_ret = dap_proc_thread_callback_add(NULL, s_queue_io_callback, a_msg);
+    if (l_ret != 0)
+        atomic_fetch_sub(&s_gdb_io_depth, 1);
+    return l_ret;
+}
+
+static void s_io_queue_drain(uint32_t a_timeout_ms)
+{
+    uint32_t l_waited = 0;
+    while (atomic_load(&s_gdb_io_depth) && l_waited < a_timeout_ms) {
+        dap_usleep(1000);
+        ++l_waited;
+    }
+    uint32_t l_left = atomic_load(&s_gdb_io_depth);
+    if (l_left)
+        log_it(L_WARNING, "GlobalDB: %u queued I/O operation(s) still pending after %u ms at deinit", l_left, a_timeout_ms);
+    else
+        debug_if(g_dap_global_db_debug_more, L_DEBUG, "GlobalDB: I/O queue drained");
+}
+
 static bool s_queue_io_callback(void * a_arg)
 {
     struct queue_io_msg *l_msg = (struct queue_io_msg *) a_arg;
@@ -1713,6 +1854,7 @@ static bool s_queue_io_callback(void * a_arg)
                l_msg->opcode);
     }
     s_queue_io_msg_delete(l_msg);
+    atomic_fetch_sub(&s_gdb_io_depth, 1);
     return false;
 }
 
