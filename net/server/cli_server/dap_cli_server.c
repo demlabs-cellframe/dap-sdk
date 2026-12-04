@@ -359,6 +359,12 @@ static bool s_allowed_cmd_check_method(const char *a_method) {
     // otherwise report stale/no version data. Nothing sensitive is revealed.
     if (!dap_strcmp(a_method, "version"))
         return true;
+    // No allowed_cmd configured means the historical open CLI: a fresh
+    // install without the option must not answer every command with "is
+    // restricted". The operator's policy applies only when the list is set.
+    // The standalone RPC service keeps its own, separate access rules.
+    if (!s_cli_allowed_cmd_list)
+        return true;
     bool l_allowed = !!dap_str_find(s_cli_allowed_cmd_list, a_method);
     debug_if(!l_allowed, L_ERROR, "Command %s is restricted", a_method);
     return l_allowed;
