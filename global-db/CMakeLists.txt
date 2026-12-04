@@ -49,7 +49,16 @@ endif()
 
 if(BUILD_WITH_GDB_DRIVER_SQLITE)
     list(APPEND dap_global_db_SRC dap_global_db_driver_sqlite.c)
-    set(dap_global_db_LIBS ${dap_global_db_LIBS} sqlite3)
+    # Prefer the static archive: libsqlite3 is the node's only non-libc
+    # runtime dependency, and linking it in makes the package run on every
+    # Debian-family system regardless of the sqlite version it ships.
+    find_library(SQLITE3_STATIC_LIB NAMES libsqlite3.a)
+    if(SQLITE3_STATIC_LIB)
+        message(STATUS "[*] Linking the static sqlite3: ${SQLITE3_STATIC_LIB}")
+        set(dap_global_db_LIBS ${dap_global_db_LIBS} ${SQLITE3_STATIC_LIB})
+    else()
+        set(dap_global_db_LIBS ${dap_global_db_LIBS} sqlite3)
+    endif()
     add_definitions("-DDAP_CHAIN_GDB_ENGINE_SQLITE")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DSQLITE_THREADSAFE=2")
 endif()
