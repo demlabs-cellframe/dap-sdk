@@ -312,7 +312,7 @@ void *dap_enc_sig_sphincsplus_read_signature(const uint8_t *a_buf, size_t a_bufl
 // sanity check
     dap_return_val_if_pass(!a_buf || a_buflen < sizeof(uint64_t) * 2 + sizeof(sphincsplus_base_params_t), NULL);
 // func work
-    uint64_t l_buflen;
+    uint64_t l_buflen = 0;
     uint64_t l_sig_len = a_buflen - sizeof(uint64_t) * 2 - sizeof(sphincsplus_base_params_t);
     sphincsplus_signature_t* l_sign = DAP_NEW_Z_RET_VAL_IF_FAIL(sphincsplus_signature_t, NULL);
     l_sign->sig_data = DAP_NEW_Z_SIZE_RET_VAL_IF_FAIL(uint8_t, l_sig_len, NULL, l_sign);
@@ -325,8 +325,8 @@ void *dap_enc_sig_sphincsplus_read_signature(const uint8_t *a_buf, size_t a_bufl
     );
 // out work
     int l_res_check = sphincsplus_check_params(&l_sign->sig_params);
-    if (l_res_des || l_res_check) {
-        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check );
+    if (l_res_des || l_res_check || l_buflen != a_buflen || l_sign->sig_len != l_sig_len) {
+        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check ? l_res_check : -5);
         DAP_DEL_MULTY(l_sign->sig_data, l_sign);
         return NULL;
     }
