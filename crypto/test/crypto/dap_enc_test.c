@@ -5,6 +5,7 @@
 #include "rand/dap_rand.h"
 #include "dap_sign.h"
 #include "dap_enc.h"
+#include "dap_enc_sphincsplus.h"
 
 #define LOG_TAG "dap_crypto_enc_tests"
 #define DAP_CHAIN_ATOM_MAX_SIZE (256 * 1024) // 256 KB
@@ -508,9 +509,48 @@ static void test_serialize_deserialize_pub_priv(dap_enc_key_type_t key_type)
     unlink(TEST_SER_FILE_NAME);
 }
 
+static void test_malformed_sig_deserialization(void)
+{
+    dap_print_module_name("malformed PQC sig deserialization");
+    // Falcon: buffer has 4 bytes of sig_data, but header claims sig_len = 1024
+    {
+        uint8_t l_buf[sizeof(uint64_t) * 2 + sizeof(uint32_t) * 3 + 4] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint32_t l_degree = 9; // FALCON_512
+        uint32_t l_kind = 1;   // FALCON_COMPRESSED
+        uint32_t l_type = 0;   // FALCON_DYNAMIC
+        uint64_t l_sig_len = 1024;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + 8, &l_degree, sizeof(l_degree));
+        memcpy(l_buf + 12, &l_kind, sizeof(l_kind));
+        memcpy(l_buf + 16, &l_type, sizeof(l_type));
+        memcpy(l_buf + 20, &l_sig_len, sizeof(l_sig_len));
+        size_t l_in_len = sizeof(l_buf);
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_FALCON, l_buf, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject Falcon signature with mismatched sig_len");
+    }
+    // SPHINCS+: buffer has 4 bytes of sig_data, but header claims sig_len = 65536
+    {
+        dap_enc_key_t *l_key = dap_enc_key_new_generate(DAP_ENC_KEY_TYPE_SIG_SPHINCSPLUS, NULL, 0, NULL, 0, 0);
+        dap_assert_PIF(l_key != NULL, "Generate SPHINCS+ key for malformed sig test");
+        sphincsplus_base_params_t l_params = ((sphincsplus_public_key_t *)l_key->pub_key_data)->params;
+        uint8_t l_buf[sizeof(uint64_t) * 2 + sizeof(sphincsplus_base_params_t) + 4] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint64_t l_sig_len = 65536;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + sizeof(uint64_t), &l_params, sizeof(l_params));
+        memcpy(l_buf + sizeof(uint64_t) + sizeof(l_params), &l_sig_len, sizeof(l_sig_len));
+        size_t l_in_len = sizeof(l_buf);
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_SPHINCSPLUS, l_buf, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject SPHINCS+ signature with mismatched sig_len");
+        dap_enc_key_delete(l_key);
+    }
+}
+
 void dap_enc_tests_run() {
     dap_print_module_name("dap_enc");
     dap_init_test_case();
+    test_malformed_sig_deserialization();
     test_encode_decode_raw(500);
     test_encode_decode_raw_b64(500);
     test_encode_decode_raw_b64_url_safe(500);
