@@ -55,7 +55,9 @@ if(BUILD_WITH_GDB_DRIVER_SQLITE)
     find_library(SQLITE3_STATIC_LIB NAMES libsqlite3.a)
     if(SQLITE3_STATIC_LIB)
         message(STATUS "[*] Linking the static sqlite3: ${SQLITE3_STATIC_LIB}")
-        set(dap_global_db_LIBS ${dap_global_db_LIBS} ${SQLITE3_STATIC_LIB})
+        # The archive's extension loading calls dlopen/dlsym; libdl must
+        # follow it in the link order.
+        set(dap_global_db_LIBS ${dap_global_db_LIBS} ${SQLITE3_STATIC_LIB} ${CMAKE_DL_LIBS})
     else()
         set(dap_global_db_LIBS ${dap_global_db_LIBS} sqlite3)
     endif()
