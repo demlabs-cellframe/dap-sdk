@@ -42,10 +42,14 @@
 #define LOG_TAG "dap_worker"
 
 typedef struct dap_worker_msg_callback {
-    dap_worker_callback_t callback; // Callback for specific client operations
-    void * arg;
+    dap_worker_callback_t callback;
+    dap_worker_callback_t drop;
+    void *arg;
+    struct dap_worker_msg_callback *next;
 } dap_worker_msg_callback_t;
 
+// Protects each worker's checked callback queue and event against shutdown.
+static pthread_mutex_t s_callbacks_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local dap_worker_t* s_worker = NULL;
 
 static time_t s_connection_timeout = 60;    // seconds
@@ -58,6 +62,28 @@ static void s_queue_es_reassign_callback( dap_events_socket_t * a_es, void * a_a
 static void s_queue_es_io_callback( dap_events_socket_t * a_es, void * a_arg);
 #endif
 static void s_queue_callback_callback( dap_events_socket_t * a_es, void * a_arg);
+
+static void s_worker_callbacks_finish(dap_worker_msg_callback_t *a_list, bool a_run)
+{
+    while (a_list) {
+        dap_worker_msg_callback_t *l_msg = a_list;
+        a_list = l_msg->next;
+        dap_worker_callback_t l_callback = a_run ? l_msg->callback : l_msg->drop;
+        if (l_callback)
+            l_callback(l_msg->arg);
+        DAP_DELETE(l_msg);
+    }
+}
+
+static void s_callback_event(dap_events_socket_t *a_es, UNUSED_ARG uint64_t a_value)
+{
+    dap_worker_t *l_worker = a_es->worker;
+    pthread_mutex_lock(&s_callbacks_lock);
+    dap_worker_msg_callback_t *l_list = l_worker->callbacks_head;
+    l_worker->callbacks_head = l_worker->callbacks_tail = NULL;
+    pthread_mutex_unlock(&s_callbacks_lock);
+    s_worker_callbacks_finish(l_list, !a_es->context->signal_exit);
+}
 
 dap_worker_t *dap_worker_get_current() {
     return s_worker;
@@ -151,13 +177,17 @@ int dap_worker_context_callback_started(dap_context_t * a_context, void *a_arg)
     l_worker->queue_es_io       = dap_context_create_queue(a_context, s_queue_es_io_callback);
     l_worker->queue_es_reassign = dap_context_create_queue(a_context, s_queue_es_reassign_callback );
 #endif
-    l_worker->queue_callback    = dap_context_create_queue(a_context, s_queue_callback_callback);
-
-    l_worker->timer_check_activity = dap_timerfd_create (s_connection_timeout * 1000 / 2,
-                                                        s_socket_all_check_activity, l_worker);
-    l_worker->timer_check_activity->worker = l_worker;
-    dap_worker_add_events_socket_unsafe(l_worker, l_worker->timer_check_activity->events_socket);
+    l_worker->queue_callback = dap_context_create_queue(a_context, s_queue_callback_callback);
     a_context->event_exit = dap_context_create_event(a_context, s_event_exit_callback);
+    dap_events_socket_t *l_event = dap_context_create_event(a_context, s_callback_event);
+    if (!l_event || !a_context->event_exit)
+        return -1;
+    pthread_mutex_lock(&s_callbacks_lock);
+    l_worker->callback_event = l_event;
+    pthread_mutex_unlock(&s_callbacks_lock);
+
+    l_worker->timer_check_activity = dap_timerfd_start_on_worker(l_worker, s_connection_timeout * 1000 / 2,
+                                                                s_socket_all_check_activity, l_worker);
     return 0;
 }
 
@@ -170,12 +200,27 @@ int dap_worker_context_callback_started(dap_context_t * a_context, void *a_arg)
 int dap_worker_context_callback_stopped(dap_context_t *a_context, void *a_arg)
 {
     dap_return_val_if_fail(a_context && a_arg, -1);
-    //TODO add deinit code for queues and others
+    dap_worker_t *l_worker = a_arg;
+    pthread_mutex_lock(&s_callbacks_lock);
+    dap_events_socket_t *l_event = l_worker->callback_event;
+    l_worker->callback_event = NULL;
+    dap_worker_msg_callback_t *l_list = l_worker->callbacks_head;
+    l_worker->callbacks_head = l_worker->callbacks_tail = NULL;
+    pthread_mutex_unlock(&s_callbacks_lock);
+    s_worker_callbacks_finish(l_list, false);
+    if (l_event)
+        dap_events_socket_remove_and_delete_unsafe(l_event, false);
+
+    dap_events_socket_t *l_es, *l_tmp;
+    HASH_ITER(hh, a_context->esockets, l_es, l_tmp) {
+        // Legacy timer pointers may still be read by module deinit; drain only
+        // checked timers, whose users hold UUIDs rather than reactor storage.
+        if (l_es->type == DESCRIPTOR_TYPE_TIMER && ((dap_timerfd_t *)l_es->_inheritor)->managed)
+            dap_timerfd_delete_on_worker_unsafe(l_worker, l_es->uuid);
+    }
     dap_context_remove(a_context->event_exit);
     dap_events_socket_delete_unsafe(a_context->event_exit, false);  // check ticket 9030
 
-    dap_worker_t *l_worker = a_arg;
-    assert(l_worker);
     log_it(L_NOTICE,"Exiting thread #%u", l_worker->id);
     return 0;
 }
@@ -521,9 +566,10 @@ void dap_worker_exec_callback_inter(dap_events_socket_t * a_es_input, dap_worker
     }
     l_msg->callback = a_callback;
     l_msg->arg = a_arg;
-    if ( dap_events_socket_queue_ptr_send_to_input (a_es_input ,l_msg ) )
-        log_it(L_ERROR, "Cant send pointer to queue input: \"%s\"(code %d)",
-                        dap_strerror(errno), errno);
+    if (dap_events_socket_queue_ptr_send_to_input(a_es_input, l_msg)) {
+        DAP_DELETE(l_msg);
+        log_it(L_ERROR, "Cant send pointer to queue input: \"%s\"(code %d)", dap_strerror(errno), errno);
+    }
 
 }
 #endif
@@ -531,19 +577,47 @@ void dap_worker_exec_callback_inter(dap_events_socket_t * a_es_input, dap_worker
 /**
  * @brief dap_worker_exec_callback_on
  */
-void dap_worker_exec_callback_on(dap_worker_t * a_worker, dap_worker_callback_t a_callback, void * a_arg)
+int dap_worker_exec_callback_on_ex(dap_worker_t *a_worker, dap_worker_callback_t a_callback, void *a_arg,
+                                   dap_worker_callback_t a_drop)
 {
-    dap_return_if_fail(a_worker && a_callback);
+    if (!a_worker || !a_callback)
+        return EINVAL;
     dap_worker_msg_callback_t *l_msg = DAP_NEW_Z(dap_worker_msg_callback_t);
-    if (!l_msg) {
-        log_it(L_CRITICAL, "%s", c_error_memory_alloc);
-        return;
-    }
-    *l_msg = (dap_worker_msg_callback_t) { .callback = a_callback, .arg = a_arg };
-    if ( dap_events_socket_queue_ptr_send( a_worker->queue_callback, l_msg ) )
-        log_it(L_ERROR, "Cant send pointer to queue input: \"%s\"(code %d)",
-                        dap_strerror(errno), errno);
+    if (!l_msg)
+        return ENOMEM;
+    *l_msg = (dap_worker_msg_callback_t) { .callback = a_callback, .drop = a_drop, .arg = a_arg };
 
+    pthread_mutex_lock(&s_callbacks_lock);
+    int l_ret = a_worker->callback_event ? 0 : ECANCELED;
+    if (!l_ret && !a_worker->callbacks_head) {
+        // Wake before publishing, while holding the same lock as the receiver.
+        // A failed first wake must not leave work stranded on a nonempty queue.
+        do {
+            l_ret = dap_events_socket_event_signal(a_worker->callback_event, 1);
+        } while (l_ret == EINTR);
+#ifdef DAP_EVENTS_CAPS_EVENT_EVENTFD
+        if (l_ret == EAGAIN) // a saturated eventfd already has a wake pending
+            l_ret = 0;
+#endif
+    }
+    if (!l_ret) {
+        if (a_worker->callbacks_tail)
+            a_worker->callbacks_tail->next = l_msg;
+        else
+            a_worker->callbacks_head = l_msg;
+        a_worker->callbacks_tail = l_msg;
+    }
+    pthread_mutex_unlock(&s_callbacks_lock);
+    if (l_ret)
+        DAP_DELETE(l_msg);
+    return l_ret;
+}
+
+void dap_worker_exec_callback_on(dap_worker_t *a_worker, dap_worker_callback_t a_callback, void *a_arg)
+{
+    int l_ret = dap_worker_exec_callback_on_ex(a_worker, a_callback, a_arg, NULL);
+    if (l_ret)
+        log_it(L_ERROR, "Can't enqueue worker callback: error %d", l_ret);
 }
 
 /**

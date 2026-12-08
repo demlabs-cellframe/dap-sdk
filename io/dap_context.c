@@ -2049,8 +2049,11 @@ dap_events_socket_t * dap_context_create_event(dap_context_t * a_context, dap_ev
 #endif
 
 #ifdef DAP_EVENTS_CAPS_EVENT_EVENTFD
-    if ( (l_es->fd = eventfd(0,EFD_NONBLOCK) ) < 0 )
-        return DAP_DELETE(l_es), log_it(L_ERROR, "Can't create eventfd, error %d: '%s'", errno, dap_strerror(errno)), NULL;
+    if ((l_es->fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) {
+        log_it(L_ERROR, "Error creating eventfd, error %d: '%s'", errno, dap_strerror(errno));
+        DAP_DEL_MULTY(l_es->buf_out, l_es);
+        return NULL;
+    }
     l_es->fd2 = l_es->fd;
 #elif defined DAP_EVENTS_CAPS_WEPOLL
     l_es->socket        = socket(AF_INET, SOCK_DGRAM, 0);
@@ -2087,8 +2090,10 @@ dap_events_socket_t * dap_context_create_event(dap_context_t * a_context, dap_ev
 #else
 #error "Not defined dap_context_create_event() on your platform"
 #endif
-    if(a_context)
-        dap_context_add(a_context,l_es);
+    if (a_context && dap_context_add(a_context, l_es)) {
+        dap_events_socket_delete_unsafe(l_es, false);
+        return NULL;
+    }
     return l_es;
 }
 

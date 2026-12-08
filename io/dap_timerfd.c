@@ -79,14 +79,62 @@ dap_timerfd_t* dap_timerfd_start(uint64_t a_timeout_ms, dap_timerfd_callback_t a
 }
 
 #ifdef DAP_OS_WINDOWS
-void CALLBACK TimerCallback(void* arg, BOOLEAN flag) {
-    dap_timerfd_t *l_timerfd = (dap_timerfd_t*)arg;
-    if ( l_timerfd->events_socket ) {
-        l_timerfd->events_socket->pending_read = 1;
-        PostQueuedCompletionStatus(l_timerfd->events_socket->worker->context->iocp, 0, (ULONG_PTR)l_timerfd->events_socket, NULL);
+static void CALLBACK s_windows_timer_callback(void *a_arg, UNUSED_ARG BOOLEAN a_flag)
+{
+    dap_timerfd_t *l_timerfd = a_arg;
+#ifdef DAP_EVENTS_CAPS_IOCP
+    dap_overlapped_t *l_op = DAP_NEW_Z(dap_overlapped_t);
+    if (l_op) {
+        l_op->op = io_read;
+        if (PostQueuedCompletionStatus(l_timerfd->worker->context->iocp, 0,
+                                       (ULONG_PTR)l_timerfd->esocket_uuid, &l_op->ol))
+            return;
+        DAP_DELETE(l_op);
     }
+    log_it(L_ERROR, "Can't post timer completion");
+#else
+    char l_signal = 0;
+    if (dap_sendto(l_timerfd->events_socket->socket, l_timerfd->port, &l_signal, sizeof(l_signal)) == SOCKET_ERROR)
+        log_it(L_ERROR, "Can't post timer event: %d", WSAGetLastError());
+#endif
+}
+
+static int s_windows_timer_arm(dap_timerfd_t *a_timer)
+{
+    if (a_timer->timeout_ms > UINT32_MAX)
+        return EINVAL;
+    return CreateTimerQueueTimer(&a_timer->th, hTimerQueue, s_windows_timer_callback,
+                                 a_timer, (DWORD)a_timer->timeout_ms, 0, WT_EXECUTEONLYONCE) ? 0 : (int)GetLastError();
 }
 #endif
+
+static void s_timerfd_delete_callback(dap_events_socket_t *a_es, UNUSED_ARG void *a_arg)
+{
+    dap_timerfd_t *l_timer = a_es->_inheritor;
+#ifdef DAP_OS_WINDOWS
+    // The timer-queue thread may still be posting to the reactor. No timer
+    // storage can be freed until it finishes. Its IOCP payload is UUID-only.
+    if (l_timer->th) {
+        DeleteTimerQueueTimer(hTimerQueue, l_timer->th, INVALID_HANDLE_VALUE);
+        l_timer->th = NULL;
+    }
+#endif
+    dap_worker_callback_t l_drop = l_timer->callback_arg_delete;
+    l_timer->callback_arg_delete = NULL;
+    if (l_drop)
+        l_drop(l_timer->callback_arg);
+}
+
+static int s_timerfd_attach(dap_worker_t *a_worker, dap_timerfd_t *a_timer)
+{
+    a_timer->worker = a_worker;
+    int l_ret = dap_worker_add_events_socket_unsafe(a_worker, a_timer->events_socket);
+#ifdef DAP_OS_WINDOWS
+    if (!l_ret && (l_ret = s_windows_timer_arm(a_timer)))
+        dap_context_remove(a_timer->events_socket);
+#endif
+    return l_ret;
+}
 
 
 /**
@@ -106,9 +154,43 @@ dap_timerfd_t* dap_timerfd_start_on_worker(dap_worker_t * a_worker, uint64_t a_t
         log_it(L_CRITICAL,"Can't create timer");
         return NULL;
     }
-    dap_worker_add_events_socket(a_worker, l_timerfd->events_socket);
     l_timerfd->worker = a_worker;
+    if (dap_worker_get_current() == a_worker) {
+        if (s_timerfd_attach(a_worker, l_timerfd)) {
+            dap_events_socket_delete_unsafe(l_timerfd->events_socket, false);
+            return NULL;
+        }
+    } else {
+        // Legacy async start returns a reactor-owned pointer. Use the checked
+        // owner/UUID API where registration and lifetime must be known.
+        dap_worker_add_events_socket(a_worker, l_timerfd->events_socket);
+    }
     return l_timerfd;
+}
+
+int dap_timerfd_start_on_worker_ex(dap_worker_t *a_worker, uint64_t a_timeout_ms, dap_timerfd_callback_t a_callback,
+                                   void *a_arg, dap_worker_callback_t a_drop, dap_events_socket_uuid_t *a_uuid)
+{
+    if (a_uuid)
+        *a_uuid = 0;
+    if (!a_worker || !a_callback || !a_timeout_ms || !a_uuid)
+        return EINVAL;
+    if (dap_worker_get_current() != a_worker)
+        return EPERM;
+    if (a_worker->context->signal_exit)
+        return ECANCELED;
+    dap_timerfd_t *l_timer = dap_timerfd_create(a_timeout_ms, a_callback, a_arg);
+    if (!l_timer)
+        return errno ? errno : EIO;
+    int l_ret = s_timerfd_attach(a_worker, l_timer);
+    if (l_ret) {
+        dap_events_socket_delete_unsafe(l_timer->events_socket, false);
+        return l_ret;
+    }
+    l_timer->managed = true;
+    l_timer->callback_arg_delete = a_drop;
+    *a_uuid = l_timer->esocket_uuid;
+    return 0;
 }
 
 /**
@@ -120,15 +202,27 @@ dap_timerfd_t* dap_timerfd_start_on_worker(dap_worker_t * a_worker, uint64_t a_t
  */
 dap_timerfd_t* dap_timerfd_create(uint64_t a_timeout_ms, dap_timerfd_callback_t a_callback, void *a_callback_arg)
 {
-    dap_timerfd_t *l_timerfd = DAP_NEW_Z(dap_timerfd_t);
-    if(!l_timerfd)
+    if (!a_timeout_ms || !a_callback) {
+        errno = EINVAL;
         return NULL;
+    }
+    dap_timerfd_t *l_timerfd = DAP_NEW_Z(dap_timerfd_t);
+    if (!l_timerfd) {
+        errno = ENOMEM;
+        return NULL;
+    }
 
     dap_events_socket_callbacks_t l_s_callbacks = {
-        .timer_callback = s_es_callback_timer
+        .timer_callback = s_es_callback_timer,
+        .delete_callback = s_timerfd_delete_callback
     };
 
-    dap_events_socket_t *l_events_socket = dap_events_socket_wrap_no_add(-1, &l_s_callbacks);
+    dap_events_socket_t *l_events_socket = dap_events_socket_wrap_no_add(INVALID_SOCKET, &l_s_callbacks);
+    if (!l_events_socket) {
+        DAP_DELETE(l_timerfd);
+        errno = ENOMEM;
+        return NULL;
+    }
     l_events_socket->type = DESCRIPTOR_TYPE_TIMER;
 
     // pass l_timerfd to events_socket
@@ -143,25 +237,28 @@ dap_timerfd_t* dap_timerfd_create(uint64_t a_timeout_ms, dap_timerfd_callback_t 
 
 #if defined DAP_OS_LINUX
     struct itimerspec l_ts;
-    int l_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
-    if(l_tfd == -1) {
-        log_it(L_WARNING, "dap_timerfd_start() failed: timerfd_create() errno=%d\n", errno);
-        DAP_DELETE(l_timerfd);
+    int l_tfd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (l_tfd == -1) {
+        int l_errno = errno;
+        log_it(L_WARNING, "timerfd_create failed: %s", dap_strerror(l_errno));
+        dap_events_socket_delete_unsafe(l_events_socket, false);
+        errno = l_errno;
         return NULL;
     }
+    l_events_socket->socket = l_tfd;
     // repeat never
     l_ts.it_interval.tv_sec = 0;
     l_ts.it_interval.tv_nsec = 0;
     // timeout for timer
     l_ts.it_value.tv_sec = a_timeout_ms / 1000;
     l_ts.it_value.tv_nsec = (a_timeout_ms % 1000) * 1000000;
-    if(timerfd_settime(l_tfd, 0, &l_ts, NULL) < 0) {
-        log_it(L_WARNING, "dap_timerfd_start() failed: timerfd_settime() errno=%d\n", errno);
-        close(l_tfd);
-        DAP_DELETE(l_timerfd);
+    if (timerfd_settime(l_tfd, 0, &l_ts, NULL) < 0) {
+        int l_errno = errno;
+        log_it(L_WARNING, "timerfd_settime failed: %s", dap_strerror(l_errno));
+        dap_events_socket_delete_unsafe(l_events_socket, false);
+        errno = l_errno;
         return NULL;
     }
-    l_events_socket->socket = l_tfd;
 #elif defined (DAP_OS_BSD)
     l_events_socket->flags = 0;
     l_events_socket->kqueue_base_flags = EV_ONESHOT;
@@ -177,44 +274,20 @@ dap_timerfd_t* dap_timerfd_create(uint64_t a_timeout_ms, dap_timerfd_callback_t 
 
 #elif defined (DAP_OS_WINDOWS)
 #ifdef DAP_EVENTS_CAPS_WEPOLL
-    l_timerfd->th = NULL;
     SOCKET l_tfd = socket(AF_INET, SOCK_DGRAM, 0);
-
-    if (l_tfd == INVALID_SOCKET) {
-        log_it(L_ERROR, "Error creating socket for type 'timer': %d", WSAGetLastError());
-        DAP_DELETE(l_timerfd);
-        DAP_DELETE(l_events_socket);
-        return NULL;
-    }
-    int buffsize = 4096;
-    setsockopt(l_tfd, SOL_SOCKET, SO_RCVBUF, (char *)&buffsize, sizeof(int));
-
-    unsigned long l_mode = 1;
-    ioctlsocket(l_tfd, FIONBIO, &l_mode);
-
-    struct sockaddr_in l_addr = { .sin_family = AF_INET, .sin_port = 0, .sin_addr = {{ .S_addr = htonl(INADDR_LOOPBACK) }} };;
-    if (bind(l_tfd, (struct sockaddr*)&l_addr, sizeof(l_addr)) < 0) {
-        log_it(L_ERROR, "Bind error: %d", WSAGetLastError());
-    } else {
-        int dummy = 100;
-        getsockname(l_tfd, (struct sockaddr*)&l_addr, &dummy);
-        l_timerfd->port = l_addr.sin_port;
-    }
-    if (!CreateTimerQueueTimer(&l_timerfd->th, hTimerQueue,
-                               (WAITORTIMERCALLBACK)TimerRoutine, l_timerfd, (DWORD)a_timeout_ms, 0, 0)) {
-        log_it(L_CRITICAL, "Timer not set, error %lu", GetLastError());
-        DAP_DELETE(l_timerfd);
-        return NULL;
-    }
     l_events_socket->socket = l_tfd;
-#elif defined DAP_EVENTS_CAPS_IOCP
-    if ( !CreateTimerQueueTimer(&l_timerfd->th, hTimerQueue, (WAITORTIMERCALLBACK)TimerCallback,
-                                l_timerfd, (DWORD)a_timeout_ms, 0, WT_EXECUTEONLYONCE) ) {
-        log_it(L_CRITICAL, "Timer not set, error %lu", GetLastError());
-        DAP_DELETE(l_timerfd);
+    struct sockaddr_in l_addr = { .sin_family = AF_INET, .sin_addr = {{ .S_addr = htonl(INADDR_LOOPBACK) }} };
+    int l_addr_size = sizeof(l_addr);
+    unsigned long l_mode = 1;
+    if (l_tfd == INVALID_SOCKET || ioctlsocket(l_tfd, FIONBIO, &l_mode) ||
+            bind(l_tfd, (struct sockaddr *)&l_addr, sizeof(l_addr)) ||
+            getsockname(l_tfd, (struct sockaddr *)&l_addr, &l_addr_size)) {
+        int l_errno = WSAGetLastError();
+        dap_events_socket_delete_unsafe(l_events_socket, false);
+        errno = l_errno;
         return NULL;
     }
-    l_events_socket->socket = INVALID_SOCKET;
+    l_timerfd->port = l_addr.sin_port;
 #endif
 #endif
     debug_if(g_debug_reactor, L_DEBUG, "Create timer on socket "DAP_FORMAT_ESOCKET_UUID, l_timerfd->events_socket->uuid);
@@ -224,39 +297,36 @@ dap_timerfd_t* dap_timerfd_create(uint64_t a_timeout_ms, dap_timerfd_callback_t 
     return l_timerfd;
 }
 
-void dap_timerfd_reset_unsafe(dap_timerfd_t *a_timerfd)
+static int s_timerfd_reset(dap_timerfd_t *a_timerfd)
 {
-    assert(a_timerfd);
-    debug_if(g_debug_reactor, L_DEBUG, "Reset timer on socket "DAP_FORMAT_ESOCKET_UUID, a_timerfd->events_socket->uuid);
+    if (!a_timerfd || !a_timerfd->events_socket->context)
+        return EINVAL;
+    debug_if(g_debug_reactor, L_DEBUG, "Reset timer on socket "DAP_FORMAT_ESOCKET_UUID, a_timerfd->esocket_uuid);
 #if defined DAP_OS_LINUX
-    struct itimerspec l_ts;
-    // repeat never
-    l_ts.it_interval.tv_sec = 0;
-    l_ts.it_interval.tv_nsec = 0;
-    // timeout for timer
-    l_ts.it_value.tv_sec = a_timerfd->timeout_ms / 1000;
-    l_ts.it_value.tv_nsec = (a_timerfd->timeout_ms % 1000) * 1000000;
-    if(timerfd_settime(a_timerfd->tfd, 0, &l_ts, NULL) < 0) {
-        log_it(L_WARNING, "Reset timerfd failed: timerfd_settime() errno=%d\n", errno);
-    }
-#elif defined (DAP_OS_BSD)
+    struct itimerspec l_ts = { .it_value = { a_timerfd->timeout_ms / 1000,
+                                            (a_timerfd->timeout_ms % 1000) * 1000000 } };
+    return timerfd_settime(a_timerfd->tfd, 0, &l_ts, NULL) < 0 ? errno : 0;
+#elif defined DAP_OS_BSD
     dap_events_socket_t *l_es = a_timerfd->events_socket;
-    // Re-add timer in context
-    dap_context_t *l_context = l_es->context;
-    l_es->context = NULL;
-    dap_context_add(l_context, l_es);
-#elif defined (DAP_OS_WINDOWS)
-    DeleteTimerQueueTimer(hTimerQueue, a_timerfd->th, NULL);
-    if ( !CreateTimerQueueTimer(&a_timerfd->th, hTimerQueue, (WAITORTIMERCALLBACK)TimerCallback,
-                                a_timerfd, (DWORD)a_timerfd->timeout_ms, 0, WT_EXECUTEONLYONCE) )
-        log_it(L_CRITICAL, "Timer not reset, error %lu", GetLastError());
+    struct kevent l_event;
+    EV_SET(&l_event, l_es->socket, EVFILT_TIMER, l_es->kqueue_base_flags | EV_ADD,
+           l_es->kqueue_base_fflags, l_es->kqueue_data, l_es);
+    return kevent(l_es->context->kqueue_fd, &l_event, 1, NULL, 0, NULL) < 0 ? errno : 0;
+#elif defined DAP_OS_WINDOWS
+    // Keep the handle on reset: deleting/recreating could leave an old
+    // completion with the same UUID or race a timer-queue callback.
+    return ChangeTimerQueueTimer(hTimerQueue, a_timerfd->th, (DWORD)a_timerfd->timeout_ms, 0)
+        ? 0 : (int)GetLastError();
 #else
 #error "No timer reset realization for your platform"
 #endif
+}
 
-#if !defined(DAP_OS_BSD) && !defined (DAP_OS_WINDOWS)
-    dap_events_socket_set_readable_unsafe(a_timerfd->events_socket, true);
-#endif
+void dap_timerfd_reset_unsafe(dap_timerfd_t *a_timerfd)
+{
+    int l_ret = s_timerfd_reset(a_timerfd);
+    if (l_ret)
+        log_it(L_WARNING, "Can't reset timer: error %d", l_ret);
 }
 
 /**
@@ -270,15 +340,20 @@ static void s_es_callback_timer(struct dap_events_socket *a_event_sock)
         return;
     // run user's callback
     debug_if(g_debug_reactor, L_DEBUG, "Call timer cb on socket "DAP_FORMAT_ESOCKET_UUID, a_event_sock->uuid);
-    if(l_timer_fd && l_timer_fd->callback && l_timer_fd->callback(l_timer_fd->callback_arg)) {
-        dap_timerfd_reset_unsafe(l_timer_fd);
-    } else {
-        debug_if(g_debug_reactor, L_DEBUG, "Close timer on socket "DAP_FORMAT_ESOCKET_UUID, a_event_sock->uuid);
-#if defined DAP_EVENTS_CAPS_KQUEUE
-        l_timer_fd->events_socket->kqueue_base_filter = EVFILT_EMPTY;
-#endif
-        a_event_sock->flags |= DAP_SOCK_SIGNAL_CLOSE;
+    l_timer_fd->in_callback = true;
+    bool l_repeat = !(a_event_sock->flags & DAP_SOCK_SIGNAL_CLOSE) && !a_event_sock->context->signal_exit &&
+                    l_timer_fd->callback(l_timer_fd->callback_arg);
+    l_timer_fd->in_callback = false;
+    if (l_repeat && !(a_event_sock->flags & DAP_SOCK_SIGNAL_CLOSE)) {
+        int l_ret = s_timerfd_reset(l_timer_fd);
+        if (!l_ret)
+            return;
+        log_it(L_WARNING, "Can't rearm timer "DAP_FORMAT_ESOCKET_UUID": error %d", a_event_sock->uuid, l_ret);
     }
+#if defined DAP_EVENTS_CAPS_KQUEUE
+    a_event_sock->kqueue_base_filter = EVFILT_EMPTY;
+#endif
+    a_event_sock->flags |= DAP_SOCK_SIGNAL_CLOSE;
 }
 
 /**
@@ -292,7 +367,7 @@ static void s_timerfd_reset_worker_callback(void *a_arg)
     dap_events_socket_uuid_t *l_uuid = a_arg;
     dap_worker_t *l_worker = dap_worker_get_current();
     dap_events_socket_t *l_sock = dap_context_find(l_worker->context, *l_uuid);
-    if (l_sock)
+    if (l_sock && l_sock->type == DESCRIPTOR_TYPE_TIMER)
         dap_timerfd_reset_unsafe(l_sock->_inheritor);
     DAP_DELETE(l_uuid);
 }
@@ -306,7 +381,8 @@ void dap_timerfd_reset_mt(dap_worker_t *a_worker, dap_events_socket_uuid_t a_uui
     if (!a_worker || !a_uuid)
         return;
     dap_events_socket_uuid_t *l_uuid = DAP_DUP(&a_uuid);
-    dap_worker_exec_callback_on(a_worker, s_timerfd_reset_worker_callback, l_uuid);
+    if (!l_uuid || dap_worker_exec_callback_on_ex(a_worker, s_timerfd_reset_worker_callback, l_uuid, free))
+        DAP_DELETE(l_uuid);
 }
 
 /**
@@ -319,21 +395,38 @@ void dap_timerfd_delete_unsafe(dap_timerfd_t *a_timerfd)
     if (!a_timerfd || !a_timerfd->events_socket)
         return; 
     debug_if(g_debug_reactor, L_DEBUG, "Remove timer on socket "DAP_FORMAT_ESOCKET_UUID, a_timerfd->events_socket->uuid);
-    if (a_timerfd->events_socket->context)
-       dap_events_socket_remove_and_delete_unsafe(a_timerfd->events_socket, false);
+    if (a_timerfd->in_callback || !a_timerfd->events_socket->context)
+        a_timerfd->events_socket->flags |= DAP_SOCK_SIGNAL_CLOSE;
     else
-       a_timerfd->events_socket->flags |= DAP_SOCK_SIGNAL_CLOSE;
+        dap_events_socket_remove_and_delete_unsafe(a_timerfd->events_socket, false);
+}
+
+int dap_timerfd_delete_on_worker_unsafe(dap_worker_t *a_worker, dap_events_socket_uuid_t a_uuid)
+{
+    if (!a_worker || !a_uuid)
+        return EINVAL;
+    if (dap_worker_get_current() != a_worker)
+        return EPERM;
+    dap_events_socket_t *l_socket = dap_context_find(a_worker->context, a_uuid);
+    if (!l_socket)
+        return ENOENT;
+    if (l_socket->type != DESCRIPTOR_TYPE_TIMER)
+        return EINVAL;
+    dap_timerfd_delete_unsafe(l_socket->_inheritor);
+    return 0;
+}
+
+static void s_timerfd_delete_worker_callback(void *a_arg)
+{
+    dap_timerfd_delete_on_worker_unsafe(dap_worker_get_current(), *(dap_events_socket_uuid_t *)a_arg);
+    DAP_DELETE(a_arg);
 }
 
 void dap_timerfd_delete_mt(dap_worker_t *a_worker, dap_events_socket_uuid_t a_uuid)
 {
     if (!a_worker || !a_uuid)
         return;
-    dap_events_socket_remove_and_delete_mt(a_worker, a_uuid);
+    dap_events_socket_uuid_t *l_uuid = DAP_DUP(&a_uuid);
+    if (!l_uuid || dap_worker_exec_callback_on_ex(a_worker, s_timerfd_delete_worker_callback, l_uuid, free))
+        DAP_DELETE(l_uuid);
 }
-
-#ifdef DAP_EVENTS_CAPS_IOCP
-DWORD dap_del_queuetimer(HANDLE h) {
-    return h ? DeleteTimerQueueTimer(hTimerQueue, h, NULL) ? 0 : GetLastError() : 0;
-}
-#endif

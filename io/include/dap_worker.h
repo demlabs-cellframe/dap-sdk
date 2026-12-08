@@ -47,7 +47,9 @@ typedef struct dap_worker {
     dap_events_socket_t *queue_es_io; // Queue socket for io ops
     dap_events_socket_t **queue_es_io_input; // Queue socket for io ops between workers
 #endif
-    dap_events_socket_t *queue_callback;  /* Queue for pure callback on worker */
+    dap_events_socket_t *queue_callback;  /* Legacy inter-worker callback input */
+    dap_events_socket_t *callback_event;
+    struct dap_worker_msg_callback *callbacks_head, *callbacks_tail;
 
     dap_timerfd_t * timer_check_activity;
 
@@ -90,6 +92,10 @@ dap_worker_t *dap_worker_get_current();
 int dap_worker_add_events_socket_unsafe(dap_worker_t *a_worker, dap_events_socket_t *a_esocket);
 void dap_worker_add_events_socket(dap_worker_t *a_worker, dap_events_socket_t *a_events_socket);
 dap_worker_t *dap_worker_add_events_socket_auto( dap_events_socket_t * a_events_socket );
+// 0 accepts the callback: exactly one of run or (if supplied) drop gets the arg.
+// On failure neither is called and the caller retains ownership of the arg.
+int dap_worker_exec_callback_on_ex(dap_worker_t *a_worker, dap_worker_callback_t a_callback, void *a_arg,
+                                   dap_worker_callback_t a_drop);
 void dap_worker_exec_callback_on(dap_worker_t * a_worker, dap_worker_callback_t a_callback, void * a_arg);
 #ifndef DAP_EVENTS_CAPS_IOCP
 void dap_worker_add_events_socket_inter(dap_events_socket_t * a_es_input, dap_events_socket_t * a_events_socket);

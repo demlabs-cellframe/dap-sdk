@@ -48,11 +48,9 @@ typedef bool (*dap_timerfd_callback_t)(void* ); // Callback for timer. If return
 typedef struct dap_timerfd {
     uint64_t timeout_ms;
 #ifdef DAP_OS_WINDOWS
-#ifdef DAP_EVENTS_CAPS_EPOLL
-	SOCKET tfd;
-    u_short port;
-#elif defined DAP_EVENTS_CAPS_IOCP
     HANDLE th;
+#ifdef DAP_EVENTS_CAPS_WEPOLL
+    u_short port;
 #endif
 #elif defined(DAP_OS_LINUX)
     int tfd; //timer file descriptor
@@ -63,17 +61,21 @@ typedef struct dap_timerfd {
     dap_events_socket_uuid_t esocket_uuid;
     dap_timerfd_callback_t callback;
     void *callback_arg;
+    dap_worker_callback_t callback_arg_delete;
+    bool managed, in_callback;
 } dap_timerfd_t;
 
 int dap_timerfd_init();
 dap_timerfd_t* dap_timerfd_create(uint64_t a_timeout_ms, dap_timerfd_callback_t a_callback, void *a_callback_arg);
 dap_timerfd_t* dap_timerfd_start(uint64_t a_timeout_ms, dap_timerfd_callback_t a_callback, void *callback_arg);
 dap_timerfd_t* dap_timerfd_start_on_worker(dap_worker_t * a_worker, uint64_t a_timeout_ms, dap_timerfd_callback_t a_callback, void *a_callback_arg);
+// Owner thread only. On 0, the UUID identifies a registered timer and the
+// timer owns arg until removal (drop is called once, even if run never fires).
+// On failure the caller retains arg and *uuid is zero.
+int dap_timerfd_start_on_worker_ex(dap_worker_t *a_worker, uint64_t a_timeout_ms, dap_timerfd_callback_t a_callback,
+                                   void *a_arg, dap_worker_callback_t a_drop, dap_events_socket_uuid_t *a_uuid);
+int dap_timerfd_delete_on_worker_unsafe(dap_worker_t *a_worker, dap_events_socket_uuid_t a_uuid);
 void dap_timerfd_delete_mt(dap_worker_t *a_worker, dap_events_socket_uuid_t a_uuid);
 void dap_timerfd_reset_mt(dap_worker_t *a_worker, dap_events_socket_uuid_t a_uuid);
 void dap_timerfd_delete_unsafe(dap_timerfd_t *a_timerfd);
 void dap_timerfd_reset_unsafe(dap_timerfd_t *a_timerfd);
-
-#ifdef DAP_EVENTS_CAPS_IOCP
-DWORD dap_del_queuetimer(HANDLE h);
-#endif

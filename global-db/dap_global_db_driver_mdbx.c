@@ -158,40 +158,13 @@ static dap_db_pending_name_t *s_dbi_pending_names = NULL;  /* guarded by s_dbi_r
 static pthread_mutex_t s_dbi_create_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /*
- *   DESCRIPTION: A kind of replacement of the C RTL assert()
- *
- *   INPUTS:
- *
- *   OUTPUTS:
- *
- *   RETURNS:
- *      NONE
- */
-static inline void s_dap_assert_fail(int a_condition, const char *a_expr, const char *a_file, int a_line)
-{
-char    buf[255];
-int     buflen;
-
-    if ( a_condition )
-        return;
-
-    buflen = snprintf(buf, sizeof(buf), "\n[%s:%d] <%s> expresion return false\n", a_file, a_line, a_expr);
-    if (buflen > 0 && write(STDOUT_FILENO, buf, (size_t)buflen) < 0)
-        (void)0;
-    abort();
-}
-
-#define dap_assert(expr)  s_dap_assert_fail( (bool) (expr), #expr, __FILE__, __LINE__)
-
-
-/*
  *  DESCRIPTION: Validate that a buffer contains a valid group name.
  *      Must be non-empty, contain only printable ASCII (0x21..0x7E),
  *      and be null-terminated within the given length.
  */
 static bool s_is_valid_group_name(const void *a_data, size_t a_len)
 {
-    if (!a_data || a_len < 2)
+    if (!a_data || a_len < 2 || a_len > DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX + 1)
         return false;
     const uint8_t *l_bytes = (const uint8_t *)a_data;
     if (l_bytes[a_len - 1] != '\0')
@@ -241,10 +214,14 @@ int         l_total = 0, l_corrupted = 0;
         }
     }
     mdbx_cursor_close(l_cursor);
-    l_cursor = NULL;
+    if (rc != MDBX_NOTFOUND) {
+        mdbx_txn_abort(l_txn);
+        return log_it(L_ERROR, "Repair: cannot scan MASTER: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
+    }
 
     if (!l_corrupted) {
-        mdbx_txn_commit(l_txn);
+        if (MDBX_SUCCESS != (rc = mdbx_txn_abort(l_txn)))
+            return log_it(L_ERROR, "Repair: cannot end MASTER scan: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
         log_it(L_NOTICE, "MDBX$MASTER integrity check passed: all %d entries valid", l_total);
         return  0;
     }
@@ -254,11 +231,11 @@ int         l_total = 0, l_corrupted = 0;
     /* Phase 2a: collect valid subDB names from MAIN DBI (authoritative catalog) */
     MDBX_dbi l_main_dbi;
     if (MDBX_SUCCESS != (rc = mdbx_dbi_open(l_txn, NULL, 0, &l_main_dbi))) {
-        mdbx_txn_commit(l_txn);
+        mdbx_txn_abort(l_txn);
         return  log_it(L_ERROR, "Repair: cannot open MAIN DBI: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
     }
     if (MDBX_SUCCESS != (rc = mdbx_cursor_open(l_txn, l_main_dbi, &l_cursor))) {
-        mdbx_txn_commit(l_txn);
+        mdbx_txn_abort(l_txn);
         return  log_it(L_ERROR, "Repair: mdbx_cursor_open(MAIN): (%d) %s", rc, mdbx_strerror(rc)), -EIO;
     }
 
@@ -279,17 +256,27 @@ int         l_total = 0, l_corrupted = 0;
                    l_key.iov_len);
             continue;
         }
-        l_names = dap_list_append(l_names, dap_strdup(l_name_buf));
+        dap_list_t *l_entry = DAP_NEW_Z(dap_list_t);
+        if (!l_entry || !(l_entry->data = dap_strdup(l_name_buf))) {
+            DAP_DELETE(l_entry);
+            rc = ENOMEM;
+            break;
+        }
+        DL_PREPEND(l_names, l_entry);
         l_catalog_count++;
     }
     mdbx_cursor_close(l_cursor);
-    mdbx_txn_commit(l_txn);
+    int l_end_rc = mdbx_txn_abort(l_txn);
+    int l_recovered = 0, l_result = -EIO;
+    if (rc != MDBX_NOTFOUND || l_end_rc != MDBX_SUCCESS) {
+        log_it(L_ERROR, "Repair: cannot scan MAIN: (%d) %s", rc, mdbx_strerror(rc != MDBX_NOTFOUND ? rc : l_end_rc));
+        goto cleanup;
+    }
     l_txn = NULL;
 
     log_it(L_NOTICE, "Found %d valid subDB names in MDBX internal catalog", l_catalog_count);
 
     /* Phase 2b: rebuild MDBX$MASTER in a write transaction */
-    int l_recovered = 0, l_result = -EIO;
 
     if (MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_READWRITE, &l_txn))) {
         log_it(L_ERROR, "Repair: mdbx_txn_begin(rw): (%d) %s", rc, mdbx_strerror(rc));

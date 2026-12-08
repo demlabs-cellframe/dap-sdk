@@ -80,48 +80,30 @@ static dap_global_db_driver_callbacks_t s_drv_callback;                         
 int dap_global_db_driver_init(const char *a_driver_name, const char *a_filename_db)
 {
     int l_ret = -1;
-    if (s_used_driver[0] )
+    if (!a_driver_name || !a_filename_db || !*a_filename_db || strlen(a_driver_name) >= sizeof(s_used_driver))
+        return -EINVAL;
+    if (s_used_driver[0])
         dap_global_db_driver_deinit();
 
-    // Fill callbacks with zeros
-    s_drv_callback = (dap_global_db_driver_callbacks_t){ };
-
-    // Setup driver name
-    dap_strncpy( s_used_driver, a_driver_name, sizeof(s_used_driver) - 1);
-
-    char l_db_path_ext[strlen(a_driver_name) + strlen(a_filename_db) + 6];
-    if (dap_strcmp(s_used_driver, "pgsql")) { // Compose path
-        dap_mkdir_with_parents(a_filename_db);
-        snprintf(l_db_path_ext, sizeof(l_db_path_ext), "%s/gdb-%s", a_filename_db, a_driver_name);
+    char l_db_path_ext[MAX_PATH];
+    if (dap_strcmp(a_driver_name, "pgsql")) {
+        int l_len = snprintf(l_db_path_ext, sizeof(l_db_path_ext), "%s/gdb-%s", a_filename_db, a_driver_name);
+        if (l_len < 0 || (size_t)l_len >= sizeof(l_db_path_ext))
+            return -ENAMETOOLONG;
     }
 
-   // Check for engine
-    if(!dap_strcmp(s_used_driver, "ldb"))
+    if (!dap_strcmp(a_driver_name, "ldb"))
         log_it(L_ERROR, "Unsupported global_db driver \"%s\"", a_driver_name);
 #ifdef DAP_CHAIN_GDB_ENGINE_SQLITE
-    else if(!dap_strcmp(s_used_driver, "sqlite") || !dap_strcmp(s_used_driver, "sqlite3") )
+    else if (!dap_strcmp(a_driver_name, "sqlite") || !dap_strcmp(a_driver_name, "sqlite3"))
         l_ret = dap_global_db_driver_sqlite_init(l_db_path_ext, &s_drv_callback);
 #endif
 #ifdef DAP_CHAIN_GDB_ENGINE_MDBX
-    else if(!dap_strcmp(s_used_driver, "mdbx")) {
+    else if (!dap_strcmp(a_driver_name, "mdbx"))
         l_ret = dap_global_db_driver_mdbx_init(l_db_path_ext, &s_drv_callback);
-#ifdef DAP_CHAIN_GDB_ENGINE_SQLITE
-        if (l_ret) {
-            log_it(L_WARNING, "MDBX driver init failed (code %d), falling back to SQLite", l_ret);
-            s_drv_callback = (dap_global_db_driver_callbacks_t){ };
-            dap_strncpy(s_used_driver, "sqlite", sizeof(s_used_driver) - 1);
-            char l_sqlite_path[strlen(a_filename_db) + sizeof("/gdb-sqlite")];
-            snprintf(l_sqlite_path, sizeof(l_sqlite_path), "%s/gdb-sqlite", a_filename_db);
-            l_ret = dap_global_db_driver_sqlite_init(l_sqlite_path, &s_drv_callback);
-            if (!l_ret)
-                log_it(L_NOTICE, "Successfully fell back to SQLite driver");
-        }
 #endif
-    }
-#endif
-
 #ifdef DAP_CHAIN_GDB_ENGINE_PGSQL
-    else if(!dap_strcmp(s_used_driver, "pgsql"))
+    else if (!dap_strcmp(a_driver_name, "pgsql"))
     #ifdef DAP_SDK_TESTS
     {
         char *l_pg_conninfo = getenv("PG_CONNINFO");
@@ -152,6 +134,10 @@ int dap_global_db_driver_init(const char *a_driver_name, const char *a_filename_
     else
         log_it(L_ERROR, "Unknown global_db driver \"%s\"", a_driver_name);
 
+    if (!l_ret)
+        dap_strncpy(s_used_driver, a_driver_name, sizeof(s_used_driver) - 1);
+    else
+        s_drv_callback = (dap_global_db_driver_callbacks_t){ 0 };
     return l_ret;
 }
 
@@ -177,7 +163,8 @@ void dap_global_db_driver_deinit(void)
     if(s_drv_callback.deinit)
         s_drv_callback.deinit();
 
-    s_used_driver [ 0 ] = '\0';
+    s_drv_callback = (dap_global_db_driver_callbacks_t){ 0 };
+    s_used_driver[0] = '\0';
 }
 
 /**
@@ -511,19 +498,50 @@ dap_global_db_pkt_pack_t *dap_global_db_driver_get_by_hash(const char *a_group, 
     return NULL;
 }
 
+int dap_global_db_driver_apply_group_atomic(dap_store_obj_t *a_store_objs, size_t a_store_count)
+{
+    if (!a_store_objs || !a_store_count || !a_store_objs[0].group)
+        return -EINVAL;
+    if (!s_drv_callback.apply_store_obj || !s_drv_callback.transaction_start || !s_drv_callback.transaction_end)
+        return -ENOTSUP;
+
+    const char *l_group = a_store_objs[0].group;
+    size_t l_group_len = strlen(l_group);
+    if (!l_group_len || l_group_len > DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX)
+        return -EINVAL;
+    for (size_t i = 0; i < a_store_count; ++i) {
+        dap_store_obj_t *l_obj = a_store_objs + i;
+        if (!l_obj->group || strcmp(l_group, l_obj->group) || !l_obj->key || !*l_obj->key ||
+            strlen(l_obj->key) >= DAP_GLOBAL_DB_KEY_SIZE_MAX || !l_obj->timestamp || !l_obj->crc ||
+            (l_obj->flags & (DAP_GLOBAL_DB_RECORD_ERASE | DAP_GLOBAL_DB_RECORD_NEW)) ||
+            (l_obj->value_len && !l_obj->value) || !dap_global_db_isalnum_group_key(l_obj, true))
+            return -EINVAL;
+    }
+
+    int l_ret = s_drv_callback.transaction_start();
+    if (l_ret)
+        return l_ret;
+    for (size_t i = 0; i < a_store_count && !l_ret; ++i)
+        l_ret = s_drv_callback.apply_store_obj(a_store_objs + i);
+    int l_end_ret = s_drv_callback.transaction_end(!l_ret);
+    if (l_ret && l_end_ret)
+        log_it(L_ERROR, "Could not roll back import of group %s: %d", l_group, l_end_ret);
+    return l_ret ? l_ret : l_end_ret;
+}
+
 int dap_global_db_driver_txn_start()
 {
-    if (s_drv_callback.transaction_start)
+    if (s_drv_callback.transaction_start && !s_drv_callback.transaction_explicit_only)
         return s_drv_callback.transaction_start();
-    debug_if(g_dap_global_db_debug_more, L_WARNING, "Driver %s not have transaction_start callback", s_used_driver);
+    debug_if(g_dap_global_db_debug_more, L_WARNING, "Driver %s does not enable implicit transactions", s_used_driver);
     return -1;
 }
 
 int dap_global_db_driver_txn_end(bool a_commit)
 {
-    if (s_drv_callback.transaction_end)
-        return  s_drv_callback.transaction_end(a_commit);
-    debug_if(g_dap_global_db_debug_more, L_WARNING, "Driver %s not have transaction_end callback", s_used_driver);
+    if (s_drv_callback.transaction_end && !s_drv_callback.transaction_explicit_only)
+        return s_drv_callback.transaction_end(a_commit);
+    debug_if(g_dap_global_db_debug_more, L_WARNING, "Driver %s does not enable implicit transactions", s_used_driver);
     return -1;
 }
 
