@@ -46,6 +46,7 @@
 #include "include/dap_enc_http.h"
 #include "dap_enc_base64.h"
 #include "dap_enc_msrln.h"
+#include "dap_enc_kyber.h"
 #include "http_status_code.h"
 #include "dap_http_ban_list_client.h"
 #include "json.h"
@@ -98,8 +99,8 @@ void dap_enc_http_set_acl_callback(dap_enc_acl_callback_t a_callback)
  * @param cl_st HTTP Simple client instance
  * @param arg Pointer to bool with okay status (true if everything is ok, by default)
  */
-// The KEX message is MSRLN_PKA_BYTES + optional sign(s); anything much larger
-// is abuse. Caps the heap allocation for the decoded handshake body.
+// The handshake carries a KEX public key followed by optional signatures.
+// Cap the heap allocation for the decoded body.
 #define DAP_ENC_HTTP_KEX_REQUEST_MAX (64 * 1024)
 
 void enc_http_proc(struct dap_http_simple *cl_st, void * arg)
@@ -119,10 +120,20 @@ void enc_http_proc(struct dap_http_simple *cl_st, void * arg)
 
         log_it(L_DEBUG, "Stream encryption: %s\t public key exchange: %s",dap_enc_get_type_name(l_enc_block_type),
                dap_enc_get_type_name(l_pkey_exchange_type));
-        // Query-string parameters are attacker-controlled: this endpoint speaks
-        // MSRLN only, so anything else in pkey_exchange_type/pkey_exchange_size
-        // is an attempt to skew the offsets below
-        if (l_pkey_exchange_type != DAP_ENC_KEY_TYPE_MSRLN || l_pkey_exchange_size != MSRLN_PKA_BYTES) {
+        // The size in the query determines where the signatures start. Only
+        // accept known key exchange algorithms with their exact key sizes.
+        size_t l_expected_pkey_size = 0;
+        switch (l_pkey_exchange_type) {
+        case DAP_ENC_KEY_TYPE_MSRLN:
+            l_expected_pkey_size = MSRLN_PKA_BYTES;
+            break;
+        case DAP_ENC_KEY_TYPE_KEM_KYBER512:
+            l_expected_pkey_size = KYBER_PUBLICKEYBYTES;
+            break;
+        default:
+            break;
+        }
+        if (!l_expected_pkey_size || l_pkey_exchange_size != l_expected_pkey_size) {
             log_it(L_WARNING, "Wrong KEX parameters: type %d, size %zu", (int)l_pkey_exchange_type, l_pkey_exchange_size);
             *return_code = Http_Status_BadRequest;
             return;
@@ -142,6 +153,11 @@ void enc_http_proc(struct dap_http_simple *cl_st, void * arg)
             return;
         }
         l_decode_len = dap_enc_base64_decode(cl_st->request, cl_st->request_size, alice_msg, DAP_ENC_DATA_TYPE_B64);
+        if (l_decode_len < l_expected_pkey_size) {
+            *return_code = Http_Status_BadRequest;
+            DAP_DELETE(alice_msg);
+            return;
+        }
         alice_msg[l_decode_len] = '\0';
         dap_chain_hash_fast_t l_sign_hash = {0};
         if (!l_protocol_version && !l_sign_count) {

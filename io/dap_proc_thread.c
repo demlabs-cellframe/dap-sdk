@@ -35,6 +35,9 @@
 
 static uint32_t s_threads_count = 0;
 static dap_proc_thread_t *s_threads = NULL;
+// Serializes submissions with queue startup/teardown (lifecycle lock -> queue lock).
+static pthread_mutex_t s_proc_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t s_proc_generation;
 
 static int s_context_callback_started(dap_context_t *a_context, void *a_arg);
 static int s_context_callback_stopped(dap_context_t *a_context, void *a_arg);
@@ -86,9 +89,14 @@ int dap_proc_thread_init(uint32_t a_threads_count)
  */
 void dap_proc_thread_deinit()
 {
-    for (uint32_t i = s_threads_count; i--; )
-        dap_context_stop_n_kill(s_threads[i].context);
+    for (uint32_t i = s_threads_count; s_threads && i--; )
+        if (s_threads[i].context)
+            dap_context_stop_n_kill(s_threads[i].context);
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    ++s_proc_generation;
     DAP_DEL_Z(s_threads);
+    s_threads_count = 0;
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
 }
 
 /**
@@ -116,6 +124,8 @@ DAP_INLINE uint32_t dap_proc_thread_get_count()
  */
 dap_proc_thread_t *dap_proc_thread_get_auto()
 {
+    if (!s_threads_count || !s_threads)
+        return NULL;
     uint32_t l_random_val;
     randombytes(&l_random_val, sizeof(l_random_val));
     uint32_t l_id_start = l_random_val % s_threads_count,
@@ -142,25 +152,43 @@ size_t dap_proc_thread_get_avg_queue_size()
     return l_ret / s_threads_count;
 }
 
+static int s_proc_callback_add_locked(dap_proc_thread_t *a_thread, dap_proc_queue_callback_t a_callback,
+                                      void *a_arg, dap_queue_msg_priority_t a_priority, dap_thread_timer_callback_t a_drop)
+{
+    if (!a_callback || a_priority < DAP_QUEUE_MSG_PRIORITY_MIN || a_priority > DAP_QUEUE_MSG_PRIORITY_MAX)
+        return EINVAL;
+    dap_proc_queue_item_t *l_item = DAP_NEW_Z(dap_proc_queue_item_t);
+    if (!l_item)
+        return ENOMEM;
+    *l_item = (dap_proc_queue_item_t){ .callback = a_callback, .callback_arg = a_arg, .drop = a_drop };
+    dap_proc_thread_t *l_thread = a_thread ? a_thread : dap_proc_thread_get_auto();
+    int l_ret = ECANCELED;
+    if (l_thread && l_thread->queue_accepting) {
+        pthread_mutex_lock(&l_thread->queue_lock);
+        if (!l_thread->context->signal_exit && !(l_ret = pthread_cond_signal(&l_thread->queue_event))) {
+            DL_APPEND(l_thread->queue[a_priority], l_item);
+            atomic_fetch_add(&l_thread->proc_queue_size, 1);
+        }
+        pthread_mutex_unlock(&l_thread->queue_lock);
+    }
+    if (l_ret)
+        DAP_DELETE(l_item);
+    return l_ret;
+}
+
+int dap_proc_thread_callback_add_pri_ex(dap_proc_thread_t *a_thread, dap_proc_queue_callback_t a_callback,
+                                       void *a_arg, dap_queue_msg_priority_t a_priority, dap_thread_timer_callback_t a_drop)
+{
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    int l_ret = s_proc_callback_add_locked(a_thread, a_callback, a_arg, a_priority, a_drop);
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
+    return l_ret;
+}
+
 int dap_proc_thread_callback_add_pri(dap_proc_thread_t *a_thread, dap_proc_queue_callback_t a_callback,
                                      void *a_callback_arg, dap_queue_msg_priority_t a_priority)
 {
-    dap_return_val_if_fail(a_callback && a_priority >= DAP_QUEUE_MSG_PRIORITY_MIN && a_priority <= DAP_QUEUE_MSG_PRIORITY_MAX, -1);
-    dap_proc_thread_t *l_thread = a_thread ? a_thread : dap_proc_thread_get_auto();
-    dap_proc_queue_item_t *l_item = DAP_NEW_Z(dap_proc_queue_item_t);
-    if (!l_item) {
-        log_it(L_CRITICAL, "Insufficient memory");
-        return -2;
-    }
-    *l_item = (dap_proc_queue_item_t){ .callback = a_callback,
-                                       .callback_arg = a_callback_arg };
-    debug_if(g_debug_reactor, L_DEBUG, "Add callback %p with arg %p to thread %p", a_callback, a_callback_arg, l_thread);
-    pthread_mutex_lock(&l_thread->queue_lock);
-    DL_APPEND(l_thread->queue[a_priority], l_item);
-    atomic_fetch_add(&l_thread->proc_queue_size, 1);
-    pthread_mutex_unlock(&l_thread->queue_lock);
-    pthread_cond_signal(&l_thread->queue_event);
-    return 0;
+    return dap_proc_thread_callback_add_pri_ex(a_thread, a_callback, a_callback_arg, a_priority, NULL);
 }
 
 /**
@@ -206,10 +234,11 @@ int dap_proc_thread_loop(dap_context_t *a_context)
             debug_if(g_debug_reactor, L_DEBUG, "Call callback %p with arg %p on thread %p",
                                             l_item->callback, l_item->callback_arg, l_thread);
             
-            if (!a_context->signal_exit && l_item->callback(l_item->callback_arg)) {
-                dap_proc_thread_callback_add_pri(l_thread, l_item->callback, l_item->callback_arg, l_item_priority);
-            }
-            DAP_DEL_Z(l_item);
+            if (l_item->callback(l_item->callback_arg) &&
+                    dap_proc_thread_callback_add_pri_ex(l_thread, l_item->callback, l_item->callback_arg,
+                                                      l_item_priority, l_item->drop) && l_item->drop)
+                l_item->drop(l_item->callback_arg);
+            DAP_DELETE(l_item);
         }
     } while (!a_context->signal_exit);
     return 0;
@@ -230,6 +259,9 @@ static int s_context_callback_started(dap_context_t UNUSED_ARG *a_context, void 
     dap_worker_t * l_worker_related = dap_events_worker_get(l_thread->context->cpu_id);
     assert(l_worker_related);
     l_worker_related->proc_queue_input = l_thread;
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    l_thread->queue_accepting = true;
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
     return 0;
 }
 
@@ -243,13 +275,17 @@ static int s_context_callback_stopped(dap_context_t UNUSED_ARG *a_context, void 
     dap_proc_thread_t *l_thread = a_arg;
     assert(l_thread);
     log_it(L_ATT, "Stop processing thread #%u", l_thread->context->cpu_id);
-    // cleanup queue
-    pthread_mutex_lock(&l_thread->queue_lock);
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    l_thread->queue_accepting = false;
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
+    // No new producers can enter, and the sole consumer has stopped. Drop
+    // outside locks because cleanup may itself submit work to another queue.
     dap_proc_queue_item_t *l_item;
     while ((l_item = s_proc_queue_pull(l_thread, NULL))) {
+        if (l_item->drop)
+            l_item->drop(l_item->callback_arg);
         DAP_DELETE(l_item);
     }
-    pthread_mutex_unlock(&l_thread->queue_lock);
     pthread_cond_destroy(&l_thread->queue_event);
     pthread_mutex_destroy(&l_thread->queue_lock);
     return 0;
@@ -257,42 +293,98 @@ static int s_context_callback_stopped(dap_context_t UNUSED_ARG *a_context, void 
 
 struct timer_arg {
     dap_proc_thread_t *thread;
-    dap_thread_timer_callback_t callback;
+    dap_thread_timer_callback_t callback, drop;
     void *callback_arg;
+    uint64_t timeout_ms, proc_generation;
+    atomic_uint refs;
     bool oneshot;
     dap_queue_msg_priority_t priority;
+    unsigned handoff_failures;
 };
+
+static void s_timer_arg_release(void *a_arg)
+{
+    struct timer_arg *l_arg = a_arg;
+    if (atomic_fetch_sub_explicit(&l_arg->refs, 1, memory_order_acq_rel) == 1) {
+        if (l_arg->drop)
+            l_arg->drop(l_arg->callback_arg);
+        DAP_DELETE(l_arg);
+    }
+}
 
 static bool s_thread_timer_callback(void *a_arg)
 {
     struct timer_arg *l_arg = a_arg;
     l_arg->callback(l_arg->callback_arg);
     if (l_arg->oneshot)
-        DAP_DELETE(l_arg);
+        l_arg->drop = NULL;
+    s_timer_arg_release(l_arg);
     return false;
 }
 
 static bool s_timer_callback(void *a_arg)
 {
     struct timer_arg *l_arg = a_arg;
-    bool l_repeat = !l_arg->oneshot;
-    dap_proc_thread_callback_add_pri(l_arg->thread, s_thread_timer_callback, l_arg, l_arg->priority);
-    return l_repeat;
+    atomic_fetch_add_explicit(&l_arg->refs, 1, memory_order_relaxed);
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    int l_ret = l_arg->proc_generation == s_proc_generation
+        ? s_proc_callback_add_locked(l_arg->thread, s_thread_timer_callback, l_arg, l_arg->priority, s_timer_arg_release)
+        : ECANCELED;
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
+    if (!l_ret) {
+        l_arg->handoff_failures = 0;
+        return !l_arg->oneshot;
+    }
+    log_it(L_WARNING, "Can't deliver timer callback to processor: error %d", l_ret);
+    s_timer_arg_release(l_arg);
+    // Retry a transient allocation failure on this same timer; a stopped proc
+    // is terminal. Bounds also prevent a one-shot from pinning its arg forever.
+    return l_ret == ENOMEM && ++l_arg->handoff_failures < 3;
 }
 
-int dap_proc_thread_timer_add_pri(dap_proc_thread_t *a_thread, dap_thread_timer_callback_t a_callback, void *a_callback_arg, uint64_t a_timeout_ms, bool a_oneshot, dap_queue_msg_priority_t a_priority)
+static void s_timer_start_on_worker(void *a_arg)
 {
-    dap_return_val_if_fail(a_callback && a_timeout_ms, -1);
-    dap_proc_thread_t *l_thread = a_thread ? a_thread : dap_proc_thread_get_auto();
-    dap_worker_t *l_worker = dap_events_worker_get(l_thread->context->cpu_id);
-    if (!l_worker) {
-        log_it(L_CRITICAL, "Worker with ID corresonding to specified processing thread ID %u doesn't exists", l_thread->context->id);
-        return -2;
+    struct timer_arg *l_arg = a_arg;
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    bool l_accepting = l_arg->proc_generation == s_proc_generation && l_arg->thread->queue_accepting;
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
+    dap_events_socket_uuid_t l_uuid;
+    int l_ret = l_accepting
+        ? dap_timerfd_start_on_worker_ex(dap_worker_get_current(), l_arg->timeout_ms, s_timer_callback,
+                                         l_arg, s_timer_arg_release, &l_uuid)
+        : ECANCELED;
+    if (l_ret) {
+        log_it(L_WARNING, "Can't arm processor timer: error %d", l_ret);
+        s_timer_arg_release(l_arg);
     }
-    struct timer_arg *l_timer_arg = DAP_NEW_Z(struct timer_arg);
-    *l_timer_arg = (struct timer_arg){  .thread = l_thread, .callback = a_callback,
-                                        .callback_arg = a_callback_arg,
-                                        .oneshot = a_oneshot, .priority = a_priority };
-    dap_timerfd_start_on_worker(l_worker, a_timeout_ms, s_timer_callback, l_timer_arg);
-    return 0;
+}
+
+int dap_proc_thread_timer_add_pri_ex(dap_proc_thread_t *a_thread, dap_thread_timer_callback_t a_callback, void *a_arg,
+                                    uint64_t a_timeout_ms, bool a_oneshot, dap_queue_msg_priority_t a_priority,
+                                    dap_thread_timer_callback_t a_drop)
+{
+    if (!a_callback || !a_timeout_ms || a_priority < DAP_QUEUE_MSG_PRIORITY_MIN || a_priority > DAP_QUEUE_MSG_PRIORITY_MAX)
+        return EINVAL;
+    struct timer_arg *l_arg = DAP_NEW_Z(struct timer_arg);
+    if (!l_arg)
+        return ENOMEM;
+    *l_arg = (struct timer_arg){ .callback = a_callback, .drop = a_drop, .callback_arg = a_arg, .timeout_ms = a_timeout_ms,
+                                .oneshot = a_oneshot, .priority = a_priority };
+    atomic_init(&l_arg->refs, 1);
+    pthread_mutex_lock(&s_proc_lifecycle_lock);
+    l_arg->thread = a_thread ? a_thread : dap_proc_thread_get_auto();
+    l_arg->proc_generation = s_proc_generation;
+    dap_worker_t *l_worker = l_arg->thread && l_arg->thread->queue_accepting
+        ? dap_events_worker_get(l_arg->thread->context->cpu_id) : NULL;
+    int l_ret = l_worker ? dap_worker_exec_callback_on_ex(l_worker, s_timer_start_on_worker, l_arg, s_timer_arg_release) : ECANCELED;
+    pthread_mutex_unlock(&s_proc_lifecycle_lock);
+    if (l_ret)
+        DAP_DELETE(l_arg);
+    return l_ret;
+}
+
+int dap_proc_thread_timer_add_pri(dap_proc_thread_t *a_thread, dap_thread_timer_callback_t a_callback, void *a_callback_arg,
+                                  uint64_t a_timeout_ms, bool a_oneshot, dap_queue_msg_priority_t a_priority)
+{
+    return dap_proc_thread_timer_add_pri_ex(a_thread, a_callback, a_callback_arg, a_timeout_ms, a_oneshot, a_priority, NULL);
 }

@@ -158,40 +158,13 @@ static dap_db_pending_name_t *s_dbi_pending_names = NULL;  /* guarded by s_dbi_r
 static pthread_mutex_t s_dbi_create_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /*
- *   DESCRIPTION: A kind of replacement of the C RTL assert()
- *
- *   INPUTS:
- *
- *   OUTPUTS:
- *
- *   RETURNS:
- *      NONE
- */
-static inline void s_dap_assert_fail(int a_condition, const char *a_expr, const char *a_file, int a_line)
-{
-char    buf[255];
-int     buflen;
-
-    if ( a_condition )
-        return;
-
-    buflen = snprintf(buf, sizeof(buf), "\n[%s:%d] <%s> expresion return false\n", a_file, a_line, a_expr);
-    if (buflen > 0 && write(STDOUT_FILENO, buf, (size_t)buflen) < 0)
-        (void)0;
-    abort();
-}
-
-#define dap_assert(expr)  s_dap_assert_fail( (bool) (expr), #expr, __FILE__, __LINE__)
-
-
-/*
  *  DESCRIPTION: Validate that a buffer contains a valid group name.
  *      Must be non-empty, contain only printable ASCII (0x21..0x7E),
  *      and be null-terminated within the given length.
  */
 static bool s_is_valid_group_name(const void *a_data, size_t a_len)
 {
-    if (!a_data || a_len < 2)
+    if (!a_data || a_len < 2 || a_len > DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX + 1)
         return false;
     const uint8_t *l_bytes = (const uint8_t *)a_data;
     if (l_bytes[a_len - 1] != '\0')
@@ -241,10 +214,14 @@ int         l_total = 0, l_corrupted = 0;
         }
     }
     mdbx_cursor_close(l_cursor);
-    l_cursor = NULL;
+    if (rc != MDBX_NOTFOUND) {
+        mdbx_txn_abort(l_txn);
+        return log_it(L_ERROR, "Repair: cannot scan MASTER: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
+    }
 
     if (!l_corrupted) {
-        mdbx_txn_commit(l_txn);
+        if (MDBX_SUCCESS != (rc = mdbx_txn_abort(l_txn)))
+            return log_it(L_ERROR, "Repair: cannot end MASTER scan: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
         log_it(L_NOTICE, "MDBX$MASTER integrity check passed: all %d entries valid", l_total);
         return  0;
     }
@@ -254,11 +231,11 @@ int         l_total = 0, l_corrupted = 0;
     /* Phase 2a: collect valid subDB names from MAIN DBI (authoritative catalog) */
     MDBX_dbi l_main_dbi;
     if (MDBX_SUCCESS != (rc = mdbx_dbi_open(l_txn, NULL, 0, &l_main_dbi))) {
-        mdbx_txn_commit(l_txn);
+        mdbx_txn_abort(l_txn);
         return  log_it(L_ERROR, "Repair: cannot open MAIN DBI: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
     }
     if (MDBX_SUCCESS != (rc = mdbx_cursor_open(l_txn, l_main_dbi, &l_cursor))) {
-        mdbx_txn_commit(l_txn);
+        mdbx_txn_abort(l_txn);
         return  log_it(L_ERROR, "Repair: mdbx_cursor_open(MAIN): (%d) %s", rc, mdbx_strerror(rc)), -EIO;
     }
 
@@ -279,17 +256,27 @@ int         l_total = 0, l_corrupted = 0;
                    l_key.iov_len);
             continue;
         }
-        l_names = dap_list_append(l_names, dap_strdup(l_name_buf));
+        dap_list_t *l_entry = DAP_NEW_Z(dap_list_t);
+        if (!l_entry || !(l_entry->data = dap_strdup(l_name_buf))) {
+            DAP_DELETE(l_entry);
+            rc = ENOMEM;
+            break;
+        }
+        DL_PREPEND(l_names, l_entry);
         l_catalog_count++;
     }
     mdbx_cursor_close(l_cursor);
-    mdbx_txn_commit(l_txn);
+    int l_end_rc = mdbx_txn_abort(l_txn);
+    int l_recovered = 0, l_result = -EIO;
+    if (rc != MDBX_NOTFOUND || l_end_rc != MDBX_SUCCESS) {
+        log_it(L_ERROR, "Repair: cannot scan MAIN: (%d) %s", rc, mdbx_strerror(rc != MDBX_NOTFOUND ? rc : l_end_rc));
+        goto cleanup;
+    }
     l_txn = NULL;
 
     log_it(L_NOTICE, "Found %d valid subDB names in MDBX internal catalog", l_catalog_count);
 
     /* Phase 2b: rebuild MDBX$MASTER in a write transaction */
-    int l_recovered = 0, l_result = -EIO;
 
     if (MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_READWRITE, &l_txn))) {
         log_it(L_ERROR, "Repair: mdbx_txn_begin(rw): (%d) %s", rc, mdbx_strerror(rc));
@@ -314,6 +301,8 @@ int         l_total = 0, l_corrupted = 0;
             log_it(L_NOTICE, "Recovered group '%s'", l_name);
         } else if (rc != MDBX_KEYEXIST) {
             log_it(L_ERROR, "Repair: mdbx_put('%s'): (%d) %s", l_name, rc, mdbx_strerror(rc));
+            mdbx_txn_abort(l_txn);
+            goto cleanup;
         }
     }
 
@@ -421,17 +410,18 @@ static bool s_dbi_pending_contains(const char *a_group) /* s_dbi_registry_lock m
     return l_p != NULL;
 }
 
-static void s_dbi_pending_add(const char *a_group) /* s_dbi_registry_lock must be held */
+static bool s_dbi_pending_add(const char *a_group) /* s_dbi_registry_lock must be held */
 {
     dap_db_pending_name_t *l_p = NULL;
     HASH_FIND_STR(s_dbi_pending_names, a_group, l_p);
     if (l_p)
-        return;
+        return true;
     l_p = DAP_NEW_Z(dap_db_pending_name_t);
     if (!l_p)
-        return;
+        return false;
     snprintf(l_p->name, sizeof(l_p->name), "%s", a_group);
     HASH_ADD_STR(s_dbi_pending_names, name, l_p);
+    return true;
 }
 
 static void s_dbi_pending_del(const char *a_group) /* s_dbi_registry_lock must be held */
@@ -499,6 +489,21 @@ MDBX_val    l_key_iov, l_data_iov;
     if ( (l_name_len = strlen(a_group)) >(int) DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX )
         return  log_it(L_ERROR, "Group name '%s' is too long (%zu>%lu)", a_group, l_name_len, DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX), NULL;
 
+    // A group created within this transaction isn't in the shared registry yet.
+    if (a_txn && a_txn == s_txn) {
+        for (dap_db_ctx_t *l_pending = s_dbi_pending; l_pending; l_pending = l_pending->pending_next) {
+            if (strcmp(l_pending->name, a_group))
+                continue;
+            dap_db_ctx_t *l_copy = DAP_NEW_Z(dap_db_ctx_t);
+            if (l_copy) {
+                l_copy->namelen = l_pending->namelen;
+                memcpy(l_copy->name, l_pending->name, l_pending->namelen);
+                l_copy->dbi = l_pending->dbi;
+            }
+            return l_copy;
+        }
+    }
+
     // One creator at a time process-wide; the previous TLS-only pending check
     // let two threads race mdbx_dbi_open() for the same new group
     pthread_mutex_lock(&s_dbi_create_lock);
@@ -510,9 +515,10 @@ MDBX_val    l_key_iov, l_data_iov;
     l_db_ctx = s_dbi_registry_get_locked(a_group);
     int l_wait_spins = 0;
     while (!l_db_ctx && s_dbi_pending_contains(a_group)) {
-        if (++l_wait_spins > 600) {          // ~30s: a creator's txn is stuck
-            log_it(L_CRITICAL, "Pending DBI creation for '%s' stuck, proceed on own risk", a_group);
-            break;
+        if (++l_wait_spins > 600) {          // ~30s: do not race the outstanding creator
+            pthread_mutex_unlock(&s_dbi_registry_lock);
+            pthread_mutex_unlock(&s_dbi_create_lock);
+            return log_it(L_ERROR, "Pending DBI creation for '%s' did not complete", a_group), NULL;
         }
         struct timespec l_ts;
         clock_gettime(CLOCK_REALTIME, &l_ts);
@@ -542,7 +548,9 @@ MDBX_val    l_key_iov, l_data_iov;
     }
 
     rc = mdbx_dbi_open(l_txn, a_group, a_flags, &l_db_ctx->dbi);
-    if  ( MDBX_SUCCESS != rc ) {
+    if (MDBX_SUCCESS != rc) {
+        if (!a_txn)
+            mdbx_txn_abort(l_txn);
         DAP_DEL_Z(l_db_ctx);
         pthread_mutex_unlock(&s_dbi_create_lock);
         return  log_it(L_CRITICAL, "mdbx_dbi_open: (%d) %s", rc, mdbx_strerror(rc)), NULL;
@@ -590,8 +598,13 @@ MDBX_val    l_key_iov, l_data_iov;
     // commits (s_db_mdbx_txn_end moves it into the registry). Publish the
     // in-flight group name process-wide so concurrent creators wait for it.
     pthread_mutex_lock(&s_dbi_registry_lock);
-    s_dbi_pending_add(a_group);
+    bool l_tracked = s_dbi_pending_add(a_group);
     pthread_mutex_unlock(&s_dbi_registry_lock);
+    if (!l_tracked) {
+        pthread_mutex_unlock(&s_dbi_create_lock);
+        DAP_DELETE(l_db_ctx);
+        return NULL; // The caller must abort its transaction.
+    }
     l_db_ctx->pending_next = s_dbi_pending;
     s_dbi_pending = l_db_ctx;
     dap_db_ctx_t *l_copy = DAP_NEW_Z(dap_db_ctx_t);
@@ -629,9 +642,11 @@ static  int s_db_mdbx_deinit(void)
         DAP_DELETE(l_reg_ctx);
     }
     pthread_mutex_unlock(&s_dbi_registry_lock);
-    if (s_mdbx_env)
+    if (s_mdbx_env) {
         mdbx_env_close(s_mdbx_env);
-
+        s_mdbx_env = NULL;
+    }
+    s_db_master_dbi = 0;
     return 0;
 }
 
@@ -658,142 +673,138 @@ static  int s_db_mdbx_deinit(void)
 
 int dap_global_db_driver_mdbx_init(const char *a_mdbx_path, dap_global_db_driver_callbacks_t *a_drv_dpt)
 {
-int rc;
-MDBX_txn    *l_txn;
-MDBX_cursor *l_cursor;
-MDBX_val    l_key_iov, l_data_iov;
-dap_list_t  *l_slist = NULL;
-char        *l_cp;
-size_t     l_upper_limit_of_db_size = 16;
-    // MB to B, default 4GB. The cast is not cosmetic: both operands are 32-bit, so a
-    // limit of 4096 MB or more wrapped around and reached mdbx as 0 - every operator
-    // who raised it above 4 GB silently got "no limit" instead of the number set, and
-    // a node that kept the default stopped writing once the file reached 1 GB (the
-    // whole 5.8 fleet hit the 1 GB latch: "GlobalDB write dropped (storage full)"
-    // thousands of times per node; 4 GB covers service state growth comfortably now
-    // that the ledger state lives in the flat-file snapshots, not in here).
-    l_upper_limit_of_db_size = (size_t)0x100000 * dap_config_get_item_uint32_default(g_config,  "global_db", "mdbx_upper_limit_of_db_size", 4096);
-    log_it(L_INFO, "Set MDBX Upper Limit of DB Size to %zu bytes", l_upper_limit_of_db_size);
+    const char *l_size_item = "mdbx_upper_limit_of_db_size";
+    const uint64_t l_mib = UINT64_C(1024) * 1024;
+    const uint64_t l_max_mb = (uint64_t)mdbx_limits_dbsize_max(-1) / l_mib;
+    // Keep the 4 GiB default where supported; 32-bit MDBX has a smaller map ceiling.
+    dap_config_item_type_t l_size_type = dap_config_get_item_type(g_config, "global_db", l_size_item);
+    int64_t l_limit_mb = dap_config_get_item_int64_default(g_config, "global_db", l_size_item,
+                                                         (int64_t)dap_min(l_max_mb, UINT64_C(4096)));
+    if ((l_size_type != DAP_CONFIG_ITEM_UNKNOWN && l_size_type != DAP_CONFIG_ITEM_DECIMAL) ||
+            l_limit_mb <= 0 || (uint64_t)l_limit_mb > l_max_mb)
+        return log_it(L_ERROR, "[global_db] %s must be between 1 and %" PRIu64 " MiB", l_size_item, l_max_mb), -ERANGE;
+    intptr_t l_upper_limit = (intptr_t)((uint64_t)l_limit_mb * l_mib);
+    log_it(L_INFO, "Set MDBX Upper Limit of DB Size to %" PRIdPTR " bytes", l_upper_limit);
 
-    snprintf(s_db_path, sizeof(s_db_path), "%s/%s", a_mdbx_path, s_subdir );/* Make a path to MDBX root */
+    int l_len = snprintf(s_db_path, sizeof(s_db_path), "%s/%s", a_mdbx_path, s_subdir);
+    if (l_len < 0 || (size_t)l_len >= sizeof(s_db_path))
+        return -ENAMETOOLONG;
     dap_path_to_native_inplace(s_db_path);
-    /* Strip trailing dir separator — MDBX/Wine chokes on paths like "C:\foo\bar\" */
+    /* Strip trailing dir separator — MDBX/Wine chokes on it. */
     size_t l_path_len = strlen(s_db_path);
     while (l_path_len > 1 && DAP_IS_DIR_SEPARATOR(s_db_path[l_path_len - 1]))
         s_db_path[--l_path_len] = '\0';
-    dap_mkdir_with_parents(s_db_path);                                      /* Create directory for the MDBX storage */
+    if (dap_mkdir_with_parents(s_db_path)) {
+        int l_errno = errno;
+        return log_it(L_ERROR, "Cannot create MDBX directory '%s': %s", s_db_path, dap_strerror(l_errno)), -l_errno;
+    }
 
-    log_it(L_NOTICE, "Directory '%s' will be used as an location for MDBX database files", s_db_path);
-    s_mdbx_env = NULL;
-    if ( MDBX_SUCCESS != (rc = mdbx_env_create(&s_mdbx_env)) )
-        return  log_it(L_CRITICAL, "mdbx_env_create: (%d) %s", rc, mdbx_strerror(rc)), -ENOENT;
+    MDBX_txn *l_txn = NULL;
+    MDBX_cursor *l_cursor = NULL;
+    dap_list_t *l_names = NULL;
+    const char *l_operation = "mdbx_env_create";
+    int rc = mdbx_env_create(&s_mdbx_env);
+    if (rc != MDBX_SUCCESS)
+        goto fail;
+    l_operation = "mdbx_env_set_maxdbs";
+    if (MDBX_SUCCESS != (rc = mdbx_env_set_maxdbs(s_mdbx_env, DAP_GLOBAL_DB_GROUPS_COUNT_MAX)))
+        goto fail;
 
-#if 0
-    if ( g_dap_global_db_debug_more )
-        mdbx_setup_debug	(	MDBX_LOG_VERBOSE, 0, 0);
-#endif
-
-
-    log_it(L_NOTICE, "Set maximum number of local groups: %lu", DAP_GLOBAL_DB_GROUPS_COUNT_MAX);
-    dap_assert ( !(rc =  mdbx_env_set_maxdbs (s_mdbx_env, DAP_GLOBAL_DB_GROUPS_COUNT_MAX)) );/* Set maximum number of the file-tables (MDBX subDB)
-                                                                              according to number of supported groups */
-
-                                                                            /* We set "unlim" for all MDBX characteristics at the moment */
+    bool l_fixed_geometry = false;
     MDBX_env_flags_t l_env_flags = MDBX_CREATE | MDBX_SAFE_NOSYNC;
 #ifdef DAP_OS_WINDOWS
-    bool l_is_wine = dap_is_wine();
-    if (l_is_wine) {
+    // Wine cannot extend memory maps or use the shared locking APIs MDBX needs.
+    l_fixed_geometry = dap_is_wine();
+    if (l_fixed_geometry) {
         log_it(L_WARNING, "Running under Wine — applying MDBX compatibility workarounds");
-        /* Wine cannot extend memory-mapped files (MDBX_UNABLE_EXTEND_MAPSIZE)
-         * and lacks shared-memory/locking APIs (error 775), so pre-allocate
-         * the full map and open in exclusive mode */
-        rc = mdbx_env_set_geometry(s_mdbx_env,
-                l_upper_limit_of_db_size, l_upper_limit_of_db_size,
-                l_upper_limit_of_db_size, 0, 0, -1);
         l_env_flags |= MDBX_EXCLUSIVE;
-    } else
+    }
 #endif
-        rc = mdbx_env_set_geometry(s_mdbx_env, -1, -1, l_upper_limit_of_db_size, -1, -1, -1);
-    if (MDBX_SUCCESS != rc)
-        return  log_it (L_CRITICAL, "mdbx_env_set_geometry (%s): (%d) %s", s_db_path, rc, mdbx_strerror(rc)),  -EINVAL;
+    l_operation = "mdbx_env_set_geometry before open";
+    rc = l_fixed_geometry
+            ? mdbx_env_set_geometry(s_mdbx_env, l_upper_limit, l_upper_limit, l_upper_limit, 0, 0, -1)
+            : mdbx_env_set_geometry(s_mdbx_env, -1, -1, l_upper_limit, -1, -1, -1);
+    if (rc != MDBX_SUCCESS)
+        goto fail;
 
-    if ( MDBX_SUCCESS != (rc = mdbx_env_open(s_mdbx_env, s_db_path, l_env_flags, 0664)) )
-        return  log_it (L_CRITICAL, "mdbx_env_open (%s): (%d) %s", s_db_path, rc, mdbx_strerror(rc)),  -EINVAL;
+    l_operation = "mdbx_env_open";
+    if (MDBX_SUCCESS != (rc = mdbx_env_open(s_mdbx_env, s_db_path, l_env_flags, 0664)))
+        goto fail;
 
-    // An existing environment keeps the geometry recorded in its meta pages, so the
-    // limit set before the open applies only to a database this call creates. Without
-    // this, raising mdbx_upper_limit_of_db_size on a node that already hit MAP_FULL
-    // changed nothing: it kept reporting "storage full" with the new value in the log
-    // until the database was thrown away. Re-apply it to the live environment; a
-    // refusal (e.g. the configured upper is below the current file size) is logged and
-    // the node keeps running with the stored geometry instead of failing to start.
-    if (MDBX_SUCCESS != (rc = mdbx_env_set_geometry(s_mdbx_env, -1, -1,
-                                                    l_upper_limit_of_db_size, -1, -1, -1)))
-        log_it(L_WARNING, "mdbx_env_set_geometry after open (%s): (%d) %s - the database keeps "
-               "the size limit it was created with", s_db_path, rc, mdbx_strerror(rc));
+    // Apply the configured limit to an existing environment as well as a new one.
+    // If MDBX cannot resize it, retain the database's stored geometry and log the refusal.
+    rc = l_fixed_geometry
+            ? mdbx_env_set_geometry(s_mdbx_env, l_upper_limit, l_upper_limit, l_upper_limit, 0, 0, -1)
+            : mdbx_env_set_geometry(s_mdbx_env, -1, -1, l_upper_limit, -1, -1, -1);
+    if (rc != MDBX_SUCCESS)
+        log_it(L_WARNING, "mdbx_env_set_geometry after open (%s): (%d) %s - keeping stored geometry",
+               s_db_path, rc, mdbx_strerror(rc));
     else {
         MDBX_envinfo l_info;
         if (mdbx_env_info_ex(s_mdbx_env, NULL, &l_info, sizeof(l_info)) == MDBX_SUCCESS)
-            log_it(L_NOTICE, "MDBX geometry applied to the open database: now %" DAP_UINT64_FORMAT_U
-                   ", upper limit %" DAP_UINT64_FORMAT_U " bytes",
+            log_it(L_NOTICE, "MDBX geometry applied: now %" PRIu64 ", upper limit %" PRIu64 " bytes",
                    l_info.mi_geo.current, l_info.mi_geo.upper);
     }
 
-    /*
-     * Since MDBX don't maintain a list of subDB with public API, we will use a "MASTER Table",
-     * be advised that this MASTER teble is not maintained accurately!!!
-     *
-     * So, Create (If)/Open a master DB (table) to keep  list of subDBs (group/table/subDB name)
-    */
-    if ( MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, 0, &l_txn)) )
-        return  log_it(L_CRITICAL, "mdbx_txn_begin: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
+    l_operation = "mdbx_txn_begin (master table)";
+    if (MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_READWRITE, &l_txn)))
+        goto fail;
+    l_operation = "mdbx_dbi_open (master table)";
+    if (MDBX_SUCCESS != (rc = mdbx_dbi_open(l_txn, s_db_master_tbl, MDBX_CREATE, &s_db_master_dbi)))
+        goto fail;
+    l_operation = "mdbx_txn_commit (master table)";
+    rc = mdbx_txn_commit(l_txn);
+    l_txn = NULL;
+    if (rc != MDBX_SUCCESS)
+        goto fail;
 
-    if ( MDBX_SUCCESS != (rc = mdbx_dbi_open(l_txn, s_db_master_tbl, MDBX_CREATE, &s_db_master_dbi)) )
-        return  log_it(L_CRITICAL, "mdbx_dbi_open: (%d) %s", rc, mdbx_strerror(rc)), -EIO;
-
-    dap_assert ( MDBX_SUCCESS == (rc = mdbx_txn_commit (l_txn)) );
-
-    /* Check MDBX$MASTER integrity and repair from MDBX catalog if needed */
-    s_db_mdbx_check_and_repair_master();
-
-    /*
-     * Run over records in the  MASTER table to get subDB names
-     */
-    if ( MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_RDONLY, &l_txn)) )
-        log_it(L_ERROR, "mdbx_txn_begin: (%d) %s", rc, mdbx_strerror(rc));
-    else if ( MDBX_SUCCESS != (rc = mdbx_cursor_open(l_txn, s_db_master_dbi, &l_cursor)) )
-        log_it(L_ERROR, "mdbx_cursor_open: (%d) %s", rc, mdbx_strerror(rc));
-    else{
-        debug_if(g_dap_global_db_debug_more, L_DEBUG, "--- List of stored groups ---");
-
-        for ( int i = 0;  !(rc = mdbx_cursor_get (l_cursor, &l_key_iov, &l_data_iov, MDBX_NEXT )); i++ )
-            {
-            debug_if(g_dap_global_db_debug_more, L_DEBUG, "MDBX SubDB #%03d [0:%zu]: '%.*s' = [0:%zu]: '%.*s'", i,
-                    l_key_iov.iov_len, (int) l_key_iov.iov_len, (char *) l_key_iov.iov_base,
-                    l_data_iov.iov_len, (int) l_data_iov.iov_len, (char *) l_data_iov.iov_base);
-
-            /* Form a simple list of the group/table name to be used after */
-            l_cp = dap_strdup(l_data_iov.iov_base);                         /* We expect an ASCIZ string as the table name */
-            l_data_iov.iov_len = strlen(l_cp);
-            l_slist = dap_list_append(l_slist, l_cp);
-            }
-        debug_if(g_dap_global_db_debug_more, L_DEBUG, "--- End-Of-List  ---");
-        mdbx_cursor_close(l_cursor);
-        }
-    dap_assert ( MDBX_SUCCESS == mdbx_txn_commit (l_txn) );
-
-
-    /* Run over the list and create/open group/tables and DB context ... */
-    dap_list_t *l_el, *l_tmp;
-    DL_FOREACH_SAFE(l_slist, l_el, l_tmp) {
-        l_data_iov.iov_base = l_el->data;
-        dap_db_ctx_t *l_db_ctx = s_cre_db_ctx_for_group(l_data_iov.iov_base, MDBX_CREATE, NULL);
-        if (l_db_ctx)
-            DAP_DELETE(l_db_ctx);
-        DL_DELETE(l_slist, l_el);
-        DAP_DELETE(l_el->data);
-        DAP_DELETE(l_el);
+    l_operation = "check/repair master table";
+    if (s_db_mdbx_check_and_repair_master() < 0) {
+        rc = MDBX_CORRUPTED;
+        goto fail;
     }
+
+    l_operation = "mdbx_txn_begin (list groups)";
+    if (MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_RDONLY, &l_txn)))
+        goto fail;
+    l_operation = "mdbx_cursor_open (list groups)";
+    if (MDBX_SUCCESS != (rc = mdbx_cursor_open(l_txn, s_db_master_dbi, &l_cursor)))
+        goto fail;
+    l_operation = "read master table";
+    MDBX_val l_key_iov, l_data_iov;
+    while (MDBX_SUCCESS == (rc = mdbx_cursor_get(l_cursor, &l_key_iov, &l_data_iov, MDBX_NEXT))) {
+        if (!s_is_valid_group_name(l_data_iov.iov_base, l_data_iov.iov_len)) {
+            rc = MDBX_CORRUPTED;
+            goto fail;
+        }
+        dap_list_t *l_entry = DAP_NEW_Z(dap_list_t);
+        if (!l_entry || !(l_entry->data = dap_strdup(l_data_iov.iov_base))) {
+            DAP_DELETE(l_entry);
+            rc = ENOMEM;
+            goto fail;
+        }
+        DL_PREPEND(l_names, l_entry);
+    }
+    if (rc != MDBX_NOTFOUND)
+        goto fail;
+    mdbx_cursor_close(l_cursor);
+    l_cursor = NULL;
+    l_operation = "mdbx_txn_abort (list groups)";
+    rc = mdbx_txn_abort(l_txn);
+    l_txn = NULL;
+    if (rc != MDBX_SUCCESS)
+        goto fail;
+
+    l_operation = "open group from master table";
+    for (dap_list_t *l_entry = l_names; l_entry; l_entry = l_entry->next) {
+        dap_db_ctx_t *l_db_ctx = s_cre_db_ctx_for_group(l_entry->data, MDBX_CREATE, NULL);
+        if (!l_db_ctx) {
+            rc = EIO;
+            goto fail;
+        }
+        DAP_DELETE(l_db_ctx);
+    }
+    dap_list_free_full(l_names, NULL);
 
     /*
     ** Fill the Driver Interface Table
@@ -814,14 +825,18 @@ size_t     l_upper_limit_of_db_size = 16;
     a_drv_dpt->transaction_start           = s_db_mdbx_txn_start;
     a_drv_dpt->transaction_end             = s_db_mdbx_txn_end;
 
-    /*
-     * MDBX support transactions but on the current circuimstance we will not get
-     * advantages of using DB Driver level BEGIN/END transactions
-     */
-    a_drv_dpt->transaction_start   = NULL;
-    a_drv_dpt->transaction_end     = NULL;
-
+    a_drv_dpt->transaction_explicit_only    = true;
     return MDBX_SUCCESS;
+
+fail:
+    log_it(L_ERROR, "%s (%s): (%d) %s", l_operation, s_db_path, rc, mdbx_strerror(rc));
+    if (l_cursor)
+        mdbx_cursor_close(l_cursor);
+    if (l_txn)
+        mdbx_txn_abort(l_txn);
+    dap_list_free_full(l_names, NULL);
+    s_db_mdbx_deinit();
+    return -EIO;
 }
 
 /*
@@ -842,10 +857,10 @@ size_t     l_upper_limit_of_db_size = 16;
  */
 static  dap_db_ctx_t  *s_get_db_ctx_for_group(const char *a_group, MDBX_txn *a_txn)
 {
-    (void) a_txn;   // lookups no longer need the caller's transaction
-    if ( !a_group )
+    (void)a_txn;
+    if (!a_group)
         return NULL;
-    if ( strlen(a_group) > DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX )
+    if (strlen(a_group) > DAP_GLOBAL_DB_GROUP_NAME_SIZE_MAX)
         return log_it(L_ERROR, "Group name '%s' is too long", a_group), NULL;
 
     // Registry only - never mdbx_dbi_open() from a lookup (see the registry
@@ -975,7 +990,7 @@ static int s_get_obj_by_text_key(MDBX_txn *a_txn, MDBX_dbi a_dbi, MDBX_val *a_ke
         }
     } while ( MDBX_SUCCESS == (rc = mdbx_cursor_get(l_cursor, a_key, a_data, MDBX_NEXT)) );
     mdbx_cursor_close(l_cursor);
-    return MDBX_NOTFOUND;
+    return rc;
 }
 
 DAP_STATIC_INLINE bool s_is_hole(struct driver_record *a_record)
@@ -1326,8 +1341,8 @@ safe_ret:
     DAP_DELETE(l_db_ctx);
     if (l_cursor)
         mdbx_cursor_close(l_cursor);
-    if (l_txn)
-        mdbx_txn_commit(l_txn);
+    if (!s_txn && l_txn)
+        mdbx_txn_abort(l_txn);
     if (a_count_out)
         *a_count_out = l_count_current;
     if (a_keys_only_read && l_obj_arr)
@@ -1370,18 +1385,15 @@ static size_t s_db_mdbx_read_count_store(const char *a_group, dap_global_db_driv
     MDBX_cursor *l_cursor = NULL;
     if ( MDBX_SUCCESS != (rc = mdbx_cursor_open(l_txn, l_db_ctx->dbi, &l_cursor)) ) {
         log_it(L_ERROR, "mdbx_cursor_open: (%d) %s", rc, mdbx_strerror(rc));
-        mdbx_txn_commit(l_txn);
-        return 0;
+        goto cleanup;
     }
     MDBX_val l_key = { .iov_base = &a_hash_from, .iov_len = sizeof(a_hash_from) },
              l_data = {};
     if ( MDBX_SUCCESS != (rc = mdbx_cursor_get(l_cursor, &l_key, &l_data, MDBX_SET_UPPERBOUND))) {
         mdbx_cursor_close(l_cursor);
-        if (!s_txn)
-            mdbx_txn_commit(l_txn);
         if (rc != MDBX_NOTFOUND)
             log_it(L_ERROR, "mdbx_cursor_get: (%d) %s", rc, mdbx_strerror(rc));
-        return 0;
+        goto cleanup;
     }
     l_ret = a_with_holes || !s_is_hole(l_data.iov_base);
     while ((MDBX_SUCCESS == (rc = mdbx_cursor_get(l_cursor, &l_key, &l_data, MDBX_NEXT))))
@@ -1461,7 +1473,7 @@ static int s_db_mdbx_apply_store_obj_with_txn(dap_store_obj_t *a_store_obj, MDBX
     dap_return_val_if_fail(a_store_obj && a_store_obj->group && (a_store_obj->crc || !a_store_obj->key), -EINVAL)
 
     uint8_t l_type_erase = a_store_obj->flags & DAP_GLOBAL_DB_RECORD_ERASE;
-    dap_return_val_if_fail(a_store_obj->key || l_type_erase, -EINVAL);
+    dap_return_val_if_fail((a_store_obj->key && *a_store_obj->key) || l_type_erase, -EINVAL);
 
     dap_db_ctx_t *l_db_ctx;
     l_db_ctx = s_get_db_ctx_for_group(a_store_obj->group, a_txn);
@@ -1479,9 +1491,11 @@ static int s_db_mdbx_apply_store_obj_with_txn(dap_store_obj_t *a_store_obj, MDBX
     MDBX_val l_key = {}, l_data;
     /* At this point we have got the DB Context for the table/group so we are can performs a main work */
     if (!l_type_erase) {
-        if( !a_store_obj->key || !*a_store_obj->key)
-            return -ENOENT;
         rc = s_get_obj_by_text_key(a_txn, l_db_ctx->dbi, &l_key, &l_data, a_store_obj->key);
+        if (rc != MDBX_SUCCESS && rc != MDBX_NOTFOUND) {
+            DAP_DELETE(l_db_ctx);
+            return rc;
+        }
         // Drop object with same text key
         if (MDBX_SUCCESS == rc && MDBX_SUCCESS != (rc = mdbx_del(a_txn, l_db_ctx->dbi, &l_key, NULL)) && rc != MDBX_NOTFOUND) {
             DAP_DELETE(l_db_ctx);
@@ -1493,28 +1507,29 @@ static int s_db_mdbx_apply_store_obj_with_txn(dap_store_obj_t *a_store_obj, MDBX
         l_key.iov_len = sizeof(l_driver_key);
         /* Compute a length of the area to keep record */
         size_t l_key_len = strnlen(a_store_obj->key, DAP_GLOBAL_DB_KEY_SIZE_MAX - 1) + 1;
-        size_t l_record_len = sizeof(struct driver_record) + a_store_obj->value_len + l_key_len;
-        if (a_store_obj->sign)
-            l_record_len += dap_sign_get_size(a_store_obj->sign);
-        struct driver_record *l_record = DAP_NEW_Z_SIZE_RET_VAL_IF_FAIL(struct driver_record, l_record_len, MDBX_PANIC);
-        dap_strncpy((char *)l_record->key_n_value_n_sign, a_store_obj->key, DAP_GLOBAL_DB_KEY_SIZE_MAX);
+        uint64_t l_sign_len = dap_sign_get_size(a_store_obj->sign);
+        size_t l_header_len = sizeof(struct driver_record) + l_key_len;
+        int l_max_value = mdbx_env_get_maxvalsize_ex(s_mdbx_env, MDBX_DB_DEFAULTS);
+        if (l_max_value < 0 || l_header_len > (size_t)l_max_value ||
+            a_store_obj->value_len > (size_t)l_max_value - l_header_len ||
+            l_sign_len > (size_t)l_max_value - l_header_len - a_store_obj->value_len ||
+            (a_store_obj->sign && !l_sign_len) || (a_store_obj->value_len && !a_store_obj->value)) {
+            DAP_DELETE(l_db_ctx);
+            return MDBX_BAD_VALSIZE;
+        }
+        size_t l_record_len = l_header_len + a_store_obj->value_len + (size_t)l_sign_len;
+        struct driver_record *l_record = DAP_NEW_Z_SIZE_RET_VAL_IF_FAIL(struct driver_record, l_record_len,
+                                                                       ENOMEM, l_db_ctx);
+        memcpy(l_record->key_n_value_n_sign, a_store_obj->key, l_key_len - 1);
         l_record->key_len = l_key_len;
         l_record->value_len = a_store_obj->value_len;
+        l_record->sign_len = l_sign_len;
         // Don't save NEW attribute
         l_record->flags = a_store_obj->flags & ~DAP_GLOBAL_DB_RECORD_NEW;
-        if (a_store_obj->value_len)                                                 /* Put <value> into the record */
+        if (a_store_obj->value_len)
             memcpy(l_record->key_n_value_n_sign + l_key_len, a_store_obj->value, a_store_obj->value_len);
-        if (a_store_obj->sign) {
-            /* Put the authorization sign */
-            l_record->sign_len = dap_sign_get_size(a_store_obj->sign);
-            if (!l_record->sign_len) {
-                DAP_DELETE(l_record);
-                DAP_DELETE(l_db_ctx);
-                log_it(L_ERROR, "Global DB store object sign corrupted");
-                return MDBX_EINVAL;
-            }
-            memcpy(l_record->key_n_value_n_sign + l_key_len + a_store_obj->value_len, a_store_obj->sign, l_record->sign_len);
-        }
+        if (l_sign_len)
+            memcpy(l_record->key_n_value_n_sign + l_key_len + a_store_obj->value_len, a_store_obj->sign, l_sign_len);
         l_data.iov_base = l_record;
         l_data.iov_len = l_record_len;
         if ( MDBX_SUCCESS != (rc = mdbx_put(a_txn, l_db_ctx->dbi, &l_key, &l_data, 0)) ) {
@@ -1565,7 +1580,10 @@ static int s_db_mdbx_apply_store_obj(dap_store_obj_t *a_store_obj)
         s_dbi_registry_drop_pending();
     } else if ( MDBX_SUCCESS != (rc2 = mdbx_txn_commit(l_txn)) ) {
         log_it (L_ERROR, "mdbx_txn_commit: (%d) %s", rc2, mdbx_strerror(rc2));
+        if (rc2 == MDBX_MAP_FULL)
+            dap_global_db_driver_storage_full_set();
         s_dbi_registry_drop_pending();
+        rc = rc2;
     } else {
         // Single-object writes commit here (not via s_db_mdbx_txn_end), so a
         // group opened by this transaction must move into the registry now.
@@ -1703,37 +1721,22 @@ safe_ret:
     return l_obj_arr;
 }
 
-// s_txn is a single static handle, not stack-based: a naive nested txn_start (BUSY,
-// silently ignored by every caller) followed by that inner call's own txn_end(true)
-// would commit/null the *outer* transaction early, losing isolation for the rest of
-// the outer batch - a latent bug for any future/rare call path that opens a txn while
-// one is already active. Track nesting depth so only the outermost start/end actually
-// begins/commits the mdbx transaction; inner start/end calls are no-ops that just
-// adjust the depth.
-static _Thread_local unsigned s_txn_depth = 0;
-
-static int s_db_mdbx_txn_start()
+// Atomic batches own one top-level transaction. A nested request cannot
+// honestly report a commit until its outer transaction has finished.
+static int s_db_mdbx_txn_start(void)
 {
-    if (s_txn) {
-        ++s_txn_depth;
-        return MDBX_SUCCESS;
-    }
-    int rc;
-    if (MDBX_SUCCESS != (rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_READWRITE, &s_txn)) )
-        return log_it(L_ERROR, "mdbx_txn_begin: (%d) %s", rc, mdbx_strerror(rc)), rc;
-    s_txn_depth = 1;
+    if (s_txn)
+        return MDBX_BUSY;
+    int rc = mdbx_txn_begin(s_mdbx_env, NULL, MDBX_TXN_READWRITE, &s_txn);
+    if (rc != MDBX_SUCCESS)
+        log_it(L_ERROR, "mdbx_txn_begin: (%d) %s", rc, mdbx_strerror(rc));
     return rc;
-
 }
 
 static int s_db_mdbx_txn_end(bool a_commit)
 {
     if (!s_txn)
         return MDBX_BAD_TXN;
-    if (s_txn_depth > 1) {
-        --s_txn_depth;
-        return MDBX_SUCCESS;
-    }
     int rc;
     if (!a_commit) {
         if ( MDBX_SUCCESS != (rc = mdbx_txn_abort(s_txn)) )
@@ -1755,9 +1758,7 @@ static int s_db_mdbx_txn_end(bool a_commit)
     // Any result but THREAD_MISMATCH means libmdbx has already terminated and
     // freed the transaction (a failed commit is aborted): keeping the handle
     // would route every later read/write of this thread into a dead txn.
-    if (rc != MDBX_THREAD_MISMATCH) {
+    if (rc != MDBX_THREAD_MISMATCH)
         s_txn = NULL;
-        s_txn_depth = 0;
-    }
     return rc;
 }

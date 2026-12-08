@@ -50,7 +50,7 @@ elseif(MACOS)
     target_include_directories(${PROJECT_NAME} INTERFACE ./macos)
 endif()
 
-if (${BUILD_DAP_IO_TESTS} MATCHES ON)
+if(BUILD_DAP_IO_TESTS)
     enable_testing()
     add_subdirectory(test)
 endif()

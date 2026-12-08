@@ -163,6 +163,7 @@ typedef struct dap_global_db_driver_callbacks {
 
     dap_global_db_driver_callback_t            deinit;
     dap_global_db_driver_callback_t            flush;
+    bool transaction_explicit_only; /* Do not change legacy batch/replication behavior. */
 } dap_global_db_driver_callbacks_t;
 
 int     dap_global_db_driver_init(const char *driver_name, const char *a_filename_db);
@@ -177,6 +178,8 @@ DAP_STATIC_INLINE void dap_store_obj_free_one(dap_store_obj_t *a_store_obj) { re
 int     dap_global_db_driver_flush(void);
 
 int dap_global_db_driver_apply(dap_store_obj_t *a_store_obj, size_t a_store_count);
+/* Store one group in a required backend transaction; no replication policy or notifications. */
+int dap_global_db_driver_apply_group_atomic(dap_store_obj_t *a_store_objs, size_t a_store_count);
 int dap_global_db_driver_add(dap_store_obj_t *a_store_obj, size_t a_store_count);
 int dap_global_db_driver_delete(dap_store_obj_t * a_store_obj, size_t a_store_count);
 dap_store_obj_t *dap_global_db_driver_read_last(const char *a_group, bool a_with_holes);

@@ -47,6 +47,7 @@ typedef enum dap_queue_msg_priority {
 typedef struct dap_proc_queue_item {
      dap_proc_queue_callback_t  callback;                                   /* An address of the action routine */
                           void *callback_arg;                               /* Address of the action routine argument */
+    dap_thread_timer_callback_t drop;                                       /* Called if queued work does not run */
     struct dap_proc_queue_item *prev;
     struct dap_proc_queue_item *next;
 } dap_proc_queue_item_t;
@@ -54,6 +55,7 @@ typedef struct dap_proc_queue_item {
 typedef struct dap_proc_thread {
     pthread_mutex_t queue_lock;                                             /* To coordinate access to the queuee's entries */
     pthread_cond_t queue_event;                                             /* Conditional variable for waiting thread event queue */
+    bool queue_accepting;                                                  /* Protected by the proc lifecycle lock */
     dap_proc_queue_item_t *queue[DAP_QUEUE_MSG_PRIORITY_COUNT];             /* List of the queue' entries in array of list according of priority numbers */
     atomic_uint proc_queue_size;                                   /* Thread's load factor (atomic for thread-safe reads) */
     dap_context_t *context;
@@ -68,11 +70,20 @@ int dap_proc_thread_loop(dap_context_t *a_context);
 
 dap_proc_thread_t *dap_proc_thread_get(uint32_t a_thread_number);
 dap_proc_thread_t *dap_proc_thread_get_auto();
+int dap_proc_thread_callback_add_pri_ex(dap_proc_thread_t *a_thread, dap_proc_queue_callback_t a_callback,
+                                       void *a_arg, dap_queue_msg_priority_t a_priority, dap_thread_timer_callback_t a_drop);
 int dap_proc_thread_callback_add_pri(dap_proc_thread_t *a_thread, dap_proc_queue_callback_t a_callback, void *a_callback_arg, dap_queue_msg_priority_t a_priority);
 DAP_STATIC_INLINE int dap_proc_thread_callback_add(dap_proc_thread_t *a_thread, dap_proc_queue_callback_t a_callback, void *a_callback_arg)
 {
     return dap_proc_thread_callback_add_pri(a_thread, a_callback, a_callback_arg, DAP_QUEUE_MSG_PRIORITY_NORMAL);
 }
+// 0 accepts scheduling; the owner worker arms the timer asynchronously.
+// A one-shot either runs or drops. For repeating timers drop runs once at
+// termination, after any already queued/running uses of arg have drained.
+// On synchronous failure the caller retains arg and drop is not called.
+int dap_proc_thread_timer_add_pri_ex(dap_proc_thread_t *a_thread, dap_thread_timer_callback_t a_callback, void *a_arg,
+                                    uint64_t a_timeout_ms, bool a_oneshot, dap_queue_msg_priority_t a_priority,
+                                    dap_thread_timer_callback_t a_drop);
 int dap_proc_thread_timer_add_pri(dap_proc_thread_t *a_thread, dap_thread_timer_callback_t a_callback, void *a_callback_arg, uint64_t a_timeout_ms, bool a_oneshot, dap_queue_msg_priority_t a_priority);
 DAP_STATIC_INLINE int dap_proc_thread_timer_add(dap_proc_thread_t *a_thread, dap_thread_timer_callback_t a_callback, void *a_callback_arg, uint64_t a_timeout_ms)
 {

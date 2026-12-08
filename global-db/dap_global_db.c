@@ -193,7 +193,16 @@ int dap_global_db_init()
         char *l_gdb_path_cfg = dap_config_get_item_str_path_default(g_config, "global_db", "path", NULL);
         s_dbi->storage_path = l_gdb_path_cfg ? l_gdb_path_cfg : dap_strdup_printf("%s/var/lib/global_db", g_sys_dir_path);
         const char *l_driver_name = dap_config_get_item_str(g_config, "global_db", "driver");
-        s_dbi->driver_name = dap_strdup(l_driver_name ? l_driver_name : "mdbx");
+#if defined(DAP_CHAIN_GDB_ENGINE_MDBX)
+        const char *l_default_driver = "mdbx";
+#elif defined(DAP_CHAIN_GDB_ENGINE_SQLITE)
+        const char *l_default_driver = "sqlite";
+#elif defined(DAP_CHAIN_GDB_ENGINE_PGSQL)
+        const char *l_default_driver = "pgsql";
+#else
+        const char *l_default_driver = "";
+#endif
+        s_dbi->driver_name = dap_strdup(l_driver_name ? l_driver_name : l_default_driver);
         
         dap_cert_t *l_signing_cert = dap_cert_find_by_name(DAP_STREAM_NODE_ADDR_CERT_NAME);
         if (l_signing_cert)
@@ -218,13 +227,6 @@ int dap_global_db_init()
     if ( (l_rc = dap_global_db_driver_init(s_dbi->driver_name, s_dbi->storage_path)) )
         return log_it(L_CRITICAL, "Hadn't initialized DB driver \"%s\" on path \"%s\", code: %d",
                        s_dbi->driver_name, s_dbi->storage_path, l_rc), l_rc;
-    // Update driver name in case of fallback (e.g. MDBX → SQLite)
-    const char *l_actual_driver = dap_global_db_driver_get_name();
-    if (l_actual_driver && dap_strcmp(s_dbi->driver_name, l_actual_driver)) {
-        log_it(L_NOTICE, "GlobalDB driver changed from \"%s\" to \"%s\" (fallback)", s_dbi->driver_name, l_actual_driver);
-        DAP_DELETE(s_dbi->driver_name);
-        s_dbi->driver_name = dap_strdup(l_actual_driver);
-    }
 
     // Clusters initialization
     if ( (l_rc = dap_global_db_cluster_init()) )

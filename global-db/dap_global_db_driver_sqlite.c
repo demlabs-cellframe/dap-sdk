@@ -64,12 +64,13 @@ static const int s_sleep_period = 500 * 1000;  /* Wait 0.5 sec */;
 static bool s_db_inited = false;
 static _Thread_local conn_list_item_t *s_conn = NULL;  // local connection
 static _Thread_local pthread_key_t s_destructor_key;
+static _Thread_local bool s_destructor_key_created;
 
 
 static void s_connection_destructor(UNUSED_ARG void *a_conn) {
     if (!s_conn)
         return;
-    sqlite3_close(s_conn->conn);
+    sqlite3_close_v2(s_conn->conn);
     log_it(L_DEBUG, "Close  connection: @%p/%p, usage: %llu", s_conn, s_conn->conn, s_conn->usage);
     DAP_DEL_Z(s_conn);
 }
@@ -147,7 +148,7 @@ static int s_db_sqlite_step(sqlite3_stmt *a_stmt, const char *a_error_msg)
 {
     dap_return_val_if_pass(!a_stmt, SQLITE_ERROR);
     int l_ret = 0;
-    for ( char i = s_attempts_count; i--; ) {
+    for (uint32_t i = s_attempts_count; i--; ) {
         l_ret = sqlite3_step(a_stmt);
         if (l_ret != SQLITE_BUSY && l_ret != SQLITE_LOCKED)
             break;
@@ -169,7 +170,7 @@ static int s_db_sqlite_prepare(sqlite3 *a_db, const char *a_str_query, sqlite3_s
 {
     dap_return_val_if_pass(!a_stmt || !a_str_query || !a_stmt, SQLITE_ERROR);
     int l_ret = 0;
-    for (char i = s_attempts_count; i--; ) {
+    for (uint32_t i = s_attempts_count; i--; ) {
         l_ret = sqlite3_prepare_v2(a_db, a_str_query, -1, a_stmt, NULL);
         if (l_ret != SQLITE_BUSY && l_ret != SQLITE_LOCKED)
             break;
@@ -191,9 +192,9 @@ static int s_db_sqlite_prepare(sqlite3 *a_db, const char *a_str_query, sqlite3_s
  */
 static int s_db_sqlite_bind_blob64(sqlite3_stmt *a_stmt, int a_pos, const void *a_data, sqlite3_uint64 a_data_size, sqlite3_destructor_type a_destructor, const char *a_error_msg)
 {
-    dap_return_val_if_pass(!a_stmt || !a_data || !a_data_size || a_pos < 0, SQLITE_ERROR);
+    dap_return_val_if_pass(!a_stmt || !a_data || a_pos < 0, SQLITE_ERROR);
     int l_ret = 0;
-    for ( char i = s_attempts_count; i--; ) {
+    for (uint32_t i = s_attempts_count; i--; ) {
         l_ret = sqlite3_bind_blob64(a_stmt, a_pos, a_data, a_data_size, a_destructor);
         if (l_ret != SQLITE_BUSY && l_ret != SQLITE_LOCKED)
             break;
@@ -248,8 +249,17 @@ static conn_list_item_t *s_db_sqlite_get_connection(bool a_trans)
     static int l_conn_idx = 0;
     if (!s_conn) {
         s_conn = DAP_NEW_Z_RET_VAL_IF_FAIL(conn_list_item_t, NULL);
-        pthread_key_create(&s_destructor_key, s_connection_destructor);
-        pthread_setspecific(s_destructor_key, (const void *)s_conn);
+        if (!s_destructor_key_created) {
+            if (pthread_key_create(&s_destructor_key, s_connection_destructor)) {
+                DAP_DEL_Z(s_conn);
+                return NULL;
+            }
+            s_destructor_key_created = true;
+        }
+        if (pthread_setspecific(s_destructor_key, s_conn)) {
+            DAP_DEL_Z(s_conn);
+            return NULL;
+        }
         char *l_error_message = NULL;
         if ( !(s_conn->conn = s_db_sqlite_open(s_filename_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX, &l_error_message)) ) {
             log_it(L_ERROR, "Can't init sqlite err: \"%s\"", l_error_message ? l_error_message: "UNKNOWN");
@@ -309,11 +319,11 @@ static int s_db_sqlite_create_group_table(const char *a_table_name, conn_list_it
 {
 // sanity check
     dap_return_val_if_pass(!a_table_name || !a_conn, -EINVAL);
-    char *l_query = dap_strdup_printf("CREATE TABLE IF NOT EXISTS \"%s\""
+    char *l_query = sqlite3_mprintf("CREATE TABLE IF NOT EXISTS \"%w\""
         "(driver_key BLOB UNIQUE NOT NULL PRIMARY KEY ON CONFLICT REPLACE, key TEXT UNIQUE NOT NULL, flags INTEGER, value BLOB, sign BLOB)",
         a_table_name);
     int l_ret = s_db_sqlite_exec(a_conn->conn, l_query, NULL, NULL, 0, NULL);
-    return DAP_DELETE(l_query), l_ret;
+    return sqlite3_free(l_query), l_ret;
 }
 
 /**
@@ -341,7 +351,7 @@ static int s_db_sqlite_apply_store_obj(dap_store_obj_t *a_store_obj)
             l_ret = -3;
             goto clean_and_ret;
         } else { //add one record
-            l_query = sqlite3_mprintf("INSERT INTO \"%s\" VALUES(?, '%s', '%d', ?, ?) "
+            l_query = sqlite3_mprintf("INSERT INTO \"%w\" VALUES(?, '%q', '%d', ?, ?) "
             "ON CONFLICT(key) DO UPDATE SET driver_key = excluded.driver_key, flags = excluded.flags, value = excluded.value, sign = excluded.sign;",
                                                   a_store_obj->group, a_store_obj->key, (int)(a_store_obj->flags & ~DAP_GLOBAL_DB_RECORD_NEW));
         }
@@ -354,9 +364,9 @@ static int s_db_sqlite_apply_store_obj(dap_store_obj_t *a_store_obj)
         }
     } else {
         if (a_store_obj->key) //delete one record
-            l_query = sqlite3_mprintf("DELETE FROM \"%s\" WHERE key = '%s'", a_store_obj->group, a_store_obj->key);
+            l_query = sqlite3_mprintf("DELETE FROM \"%w\" WHERE key = '%q'", a_store_obj->group, a_store_obj->key);
         else // remove all group
-            l_query = sqlite3_mprintf("DROP TABLE IF EXISTS \"%s\"", a_store_obj->group);
+            l_query = sqlite3_mprintf("DROP TABLE IF EXISTS \"%w\"", a_store_obj->group);
         l_ret = s_db_sqlite_exec(l_conn->conn, l_query, NULL, NULL, 0, NULL);
     }
 clean_and_ret:
@@ -425,7 +435,7 @@ static dap_store_obj_t* s_db_sqlite_read_last_store_obj(const char *a_group, boo
 // preparing
     dap_store_obj_t *l_ret = NULL;
     sqlite3_stmt *l_stmt = NULL;
-    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%s\""
+    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%w\""
                                         " WHERE flags & '%d' %s 0"
                                         " ORDER BY driver_key DESC LIMIT 1",
                                         a_group, DAP_GLOBAL_DB_RECORD_DEL,
@@ -482,13 +492,13 @@ static dap_global_db_pkt_pack_t *s_db_sqlite_get_by_hash(const char *a_group, da
     for (size_t k = 0; k < a_count; memcpy(l_blob_str + 2 * (k++), "?,", 2));
     l_blob_str[2 * a_count - 1] = '\0';
 
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\" "
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\" "
                                         " WHERE driver_key IN (%s)",
                                         a_group, l_blob_str);
-    char *l_query_size_str = sqlite3_mprintf("SELECT SUM(LENGTH(key)) + COALESCE(SUM(LENGTH(value)), 0) + COALESCE(SUM(LENGTH(sign)), 0) FROM \"%s\" "
+    char *l_query_size_str = sqlite3_mprintf("SELECT SUM(LENGTH(key)) + COALESCE(SUM(LENGTH(value)), 0) + COALESCE(SUM(LENGTH(sign)), 0) FROM \"%w\" "
                                         " WHERE driver_key IN (%s)",
                                         a_group, l_blob_str);
-    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%s\""
+    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%w\""
                                         " WHERE driver_key IN (%s) ORDER BY driver_key",
                                         a_group, l_blob_str);
     DAP_DELETE(l_blob_str);
@@ -614,10 +624,10 @@ static dap_global_db_hash_pkt_t *s_db_sqlite_read_hashes(const char *a_group, da
     const char *l_error_msg = "hashes read";
     dap_global_db_hash_pkt_t *l_ret = NULL;
     sqlite3_stmt *l_stmt_count = NULL, *l_stmt = NULL;
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\""
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\""
                                         " WHERE driver_key > ?",
                                         a_group);
-    char *l_query_str = sqlite3_mprintf("SELECT driver_key FROM \"%s\""
+    char *l_query_str = sqlite3_mprintf("SELECT driver_key FROM \"%w\""
                                         " WHERE driver_key > ?"
                                         " ORDER BY driver_key LIMIT '%d'",
                                         a_group, (int)DAP_GLOBAL_DB_COND_READ_KEYS_DEFAULT);
@@ -686,11 +696,11 @@ static dap_store_obj_t* s_db_sqlite_read_cond_store_obj(const char *a_group, dap
     const char *l_error_msg = "conditional read";
     dap_store_obj_t *l_ret = NULL;
     sqlite3_stmt *l_stmt_count = NULL, *l_stmt = NULL;
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\""
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\""
                                         " WHERE driver_key > ? AND (flags & '%d' %s 0)",
                                         a_group, DAP_GLOBAL_DB_RECORD_DEL,
                                         a_with_holes ? ">=" : "=");
-    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%s\""
+    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%w\""
                                         " WHERE driver_key > ? AND (flags & '%d' %s 0)"
                                         " ORDER BY driver_key LIMIT '%d'",
                                         a_group, DAP_GLOBAL_DB_RECORD_DEL,
@@ -755,11 +765,11 @@ static dap_store_obj_t* s_db_sqlite_read_store_obj(const char *a_group, const ch
     char *l_query_count_str = NULL;
     char *l_query_str = NULL;
     if (a_key) {
-        l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\" WHERE key='%s' AND (flags & '%d' %s 0)", a_group, a_key, DAP_GLOBAL_DB_RECORD_DEL, a_with_holes ? ">=" : "=");
-        l_query_str = sqlite3_mprintf("SELECT * FROM \"%s\" WHERE key='%s' AND (flags & '%d' %s 0)", a_group, a_key, DAP_GLOBAL_DB_RECORD_DEL, a_with_holes ? ">=" : "=");
+        l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\" WHERE key='%q' AND (flags & '%d' %s 0)", a_group, a_key, DAP_GLOBAL_DB_RECORD_DEL, a_with_holes ? ">=" : "=");
+        l_query_str = sqlite3_mprintf("SELECT * FROM \"%w\" WHERE key='%q' AND (flags & '%d' %s 0)", a_group, a_key, DAP_GLOBAL_DB_RECORD_DEL, a_with_holes ? ">=" : "=");
     } else { // no limit
-        l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\" WHERE flags & '%d' %s 0 ORDER BY driver_key", a_group, DAP_GLOBAL_DB_RECORD_DEL, a_with_holes ? ">=" : "=");
-        l_query_str = sqlite3_mprintf("SELECT * FROM \"%s\" WHERE flags & '%d' %s 0 ORDER BY driver_key LIMIT '%d'",
+        l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\" WHERE flags & '%d' %s 0 ORDER BY driver_key", a_group, DAP_GLOBAL_DB_RECORD_DEL, a_with_holes ? ">=" : "=");
+        l_query_str = sqlite3_mprintf("SELECT * FROM \"%w\" WHERE flags & '%d' %s 0 ORDER BY driver_key LIMIT '%d'",
                                         a_group, DAP_GLOBAL_DB_RECORD_DEL,
                                         a_with_holes ? ">=" : "=",
                                         a_count_out && *a_count_out ? (int)*a_count_out : -1);
@@ -810,9 +820,9 @@ static dap_store_obj_t* s_db_sqlite_read_store_obj_below_timestamp(const char *a
     dap_store_obj_t * l_ret = NULL;
     uint64_t l_count = a_count_out && *a_count_out ? *a_count_out : DAP_GLOBAL_DB_COND_READ_COUNT_DEFAULT;
     sqlite3_stmt *l_stmt_count = NULL, *l_stmt = NULL;
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\""
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\""
                                         " WHERE driver_key < ?", a_group);
-    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%s\""
+    char *l_query_str = sqlite3_mprintf("SELECT * FROM \"%w\""
                                         " WHERE driver_key < ?"
                                         " ORDER BY driver_key LIMIT '%d'", a_group, (int)l_count);
     if (!l_query_count_str || !l_query_str) {
@@ -906,7 +916,7 @@ static size_t s_db_sqlite_read_count_store(const char *a_group, dap_global_db_dr
     const char *l_error_msg = "count read";
     size_t l_ret = 0;
     sqlite3_stmt *l_stmt_count = NULL;
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\" "
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\" "
                                         " WHERE driver_key > ? AND (flags & '%d' %s 0)",
                                         a_group, DAP_GLOBAL_DB_RECORD_DEL,
                                         a_with_holes ? ">=" : "=");
@@ -942,7 +952,7 @@ static bool s_db_sqlite_is_hash(const char *a_group, dap_global_db_driver_hash_t
     const char *l_error_msg = "is hash read";
     bool l_ret = false;
     sqlite3_stmt *l_stmt_count = NULL;
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\" "
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\" "
                                         " WHERE driver_key = ?",
                                         a_group);
     if (!l_query_count_str) {
@@ -977,8 +987,8 @@ static bool s_db_sqlite_is_obj(const char *a_group, const char *a_key)
     const char *l_error_msg = "is obj read";
     bool l_ret = false;
     sqlite3_stmt *l_stmt_count = NULL;
-    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%s\" "
-                                        " WHERE key = '%s'",
+    char *l_query_count_str = sqlite3_mprintf("SELECT COUNT(*) FROM \"%w\" "
+                                        " WHERE key = '%q'",
                                         a_group, a_key);
     if (!l_query_count_str) {
         log_it(L_ERROR, "Error in SQL request forming");
@@ -1009,10 +1019,15 @@ static int s_db_sqlite_flush()
 // preparing
     char *l_error_message = NULL;
     log_it(L_DEBUG, "Start flush sqlite data base.");
+    if (!sqlite3_get_autocommit(l_conn->conn)) {
+        s_db_sqlite_free_connection(l_conn, false);
+        return SQLITE_BUSY;
+    }
     sqlite3_close(l_conn->conn);
     if ( !(l_conn->conn = s_db_sqlite_open(s_filename_db, SQLITE_OPEN_READWRITE, &l_error_message)) ) {
         log_it(L_ERROR, "Can't init sqlite err: \"%s\"", l_error_message ? l_error_message: "UNKNOWN");
         sqlite3_free(l_error_message);
+        s_connection_destructor(NULL);
         return -2;
     }
 
@@ -1020,7 +1035,6 @@ static int s_db_sqlite_flush()
     sync();
 #endif
     s_db_sqlite_free_connection(l_conn, false);
-    s_db_sqlite_free_connection(l_conn, true);
     return 0;
 }
 
@@ -1028,47 +1042,42 @@ static int s_db_sqlite_flush()
  * @brief Starts a outstanding transaction in database.
  * @return result code.
  */
-static int s_db_sqlite_transaction_start()
+static int s_db_sqlite_transaction_start(void)
 {
-// sanity check
-    conn_list_item_t *l_conn = NULL;
-    dap_return_val_if_pass(!(l_conn = s_db_sqlite_get_connection(true)), 0);
-// func work
-    if ( g_dap_global_db_debug_more )
-        log_it(L_DEBUG, "Start TX: @%p", l_conn->conn);
-    
+    conn_list_item_t *l_conn = s_db_sqlite_get_connection(true);
+    if (!l_conn)
+        return SQLITE_BUSY;
     int l_ret = s_db_sqlite_exec(l_conn->conn, "BEGIN", NULL, NULL, 0, NULL);
-    if ( l_ret != SQLITE_OK ) {
+    if (l_ret != SQLITE_OK)
         s_db_sqlite_free_connection(l_conn, true);
-    }
-    return  l_ret;
+    return l_ret;
 }
 
 /**
- * @brief Ends a outstanding transaction in database.
- * @return result code.
+ * @brief End the transaction on the same connection used for its writes.
  */
 static int s_db_sqlite_transaction_end(bool a_commit)
 {
-// sanity check
-    dap_return_val_if_pass_err(!s_conn || !s_conn->conn, -1, "Outstanding connection not exist");
-// func work
-    if ( g_dap_global_db_debug_more )
-        log_it(L_DEBUG, "End TX l_conn: @%p", s_conn->conn);
-    int l_ret = 0;
-    if (a_commit)
-        l_ret = s_db_sqlite_exec(s_conn->conn, "COMMIT", NULL, NULL, 0, NULL);
-    else
-        l_ret = s_db_sqlite_exec(s_conn->conn, "ROLLBACK", NULL, NULL, 0, NULL);
-    if ( l_ret == SQLITE_OK ) {
+    if (!s_conn || !s_conn->conn)
+        return SQLITE_MISUSE;
+    sqlite3 *l_db = s_conn->conn;
+    // SQLite can already have rolled back after an I/O, full, or memory error.
+    int l_ret = sqlite3_get_autocommit(l_db)
+            ? (a_commit ? SQLITE_ABORT : SQLITE_OK)
+            : s_db_sqlite_exec(l_db, a_commit ? "COMMIT" : "ROLLBACK", NULL, NULL, 0, NULL);
+    if (l_ret != SQLITE_OK && !sqlite3_get_autocommit(l_db) && a_commit)
+        s_db_sqlite_exec(l_db, "ROLLBACK", NULL, NULL, 0, NULL);
+    if (sqlite3_get_autocommit(l_db))
         s_db_sqlite_free_connection(s_conn, true);
-    }
-    return  l_ret;
+    else
+        // Closing the handle rolls back any remaining transaction. Do not reuse it.
+        s_connection_destructor(NULL);
+    return l_ret;
 }
 
 void dap_global_db_driver_sqlite_set_attempts_count(uint32_t a_attempts, bool a_force)
 {
-    s_attempts_count = a_force ? a_attempts : dap_max(s_attempts_count, a_attempts);
+    s_attempts_count = a_force ? dap_max(1u, a_attempts) : dap_max(s_attempts_count, a_attempts);
 }
 
 /**
@@ -1095,8 +1104,12 @@ int dap_global_db_driver_sqlite_init(const char *a_filename_db, dap_global_db_dr
     }
 
     // Check paths and create them if nessesary
-    char * l_filename_dir = dap_path_get_dirname(a_filename_db);
-    strncpy(s_filename_db, a_filename_db, sizeof(s_filename_db) - 1);
+    char *l_filename_dir = dap_path_get_dirname(a_filename_db);
+    if (!l_filename_dir) {
+        sqlite3_shutdown();
+        return -ENOMEM;
+    }
+    dap_strncpy(s_filename_db, a_filename_db, sizeof(s_filename_db) - 1);
 
     if ( !dap_dir_test(l_filename_dir) ){
         log_it(L_NOTICE, "No directory %s, trying to create...",l_filename_dir);
@@ -1106,12 +1119,24 @@ int dap_global_db_driver_sqlite_init(const char *a_filename_db, dap_global_db_dr
         if(!dap_dir_test(l_filename_dir)){
             log_it(L_ERROR, "Can't create directory, error code %d, error %d: \"%s\"",
                             l_mkdir_ret, errno, dap_strerror(errno));
+            int l_errno = errno;
             DAP_DELETE(l_filename_dir);
-            return -errno;
+            sqlite3_shutdown();
+            return -l_errno;
         }else
             log_it(L_NOTICE, "Directory created");
     }
     DAP_DEL_Z(l_filename_dir);
+
+    s_db_inited = true;
+
+    conn_list_item_t *l_conn = s_db_sqlite_get_connection(false);
+    if (!l_conn) {
+        log_it(L_ERROR, "Can't create base connection\n");
+        s_db_inited = false;
+        sqlite3_shutdown();
+        return -3;
+    }
 
     a_drv_callback->apply_store_obj              = s_db_sqlite_apply_store_obj;
     a_drv_callback->read_store_obj               = s_db_sqlite_read_store_obj;
@@ -1128,14 +1153,6 @@ int dap_global_db_driver_sqlite_init(const char *a_filename_db, dap_global_db_dr
     a_drv_callback->get_by_hash                  = s_db_sqlite_get_by_hash;
     a_drv_callback->read_hashes                  = s_db_sqlite_read_hashes;
     a_drv_callback->is_hash                      = s_db_sqlite_is_hash;
-    s_db_inited = true;
-
-    conn_list_item_t *l_conn = s_db_sqlite_get_connection(false);
-    if (!l_conn) {
-        log_it(L_ERROR, "Can't create base connection\n");
-        s_db_inited = false;
-        return -3;
-    }
 
     dap_global_db_driver_sqlite_set_attempts_count(dap_proc_thread_get_count(), false);
     s_db_sqlite_free_connection(l_conn, false);

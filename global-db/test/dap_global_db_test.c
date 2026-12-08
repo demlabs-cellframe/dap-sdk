@@ -5,6 +5,7 @@
 #include "dap_common.h"
 #include "dap_strfuncs.h"
 #include "dap_file_utils.h"
+#include "dap_config.h"
 #include "dap_events.h"
 #include "dap_proc_thread.h"
 #include "dap_hash.h"
@@ -13,6 +14,12 @@
 #include "dap_global_db_driver.h"
 #include "dap_test.h"
 #include "dap_global_db_pkt.h"
+#ifdef DAP_CHAIN_GDB_ENGINE_SQLITE
+#include <sqlite3.h>
+#endif
+#ifdef DAP_CHAIN_GDB_ENGINE_MDBX
+#include "dap_global_db_driver_mdbx.h"
+#endif
 
 #define LOG_TAG "dap_globaldb_test"
 
@@ -1319,10 +1326,117 @@ static void s_stress_test_suite(const char *db_type, size_t a_thread_count)
     log_it(L_NOTICE, "Stress test suite completed successfully");
 }
 
+#ifdef DAP_CHAIN_GDB_ENGINE_SQLITE
+static void s_test_sqlite_group_rollback(void)
+{
+    sqlite3 *l_db = NULL;
+    dap_assert_PIF(sqlite3_open_v2(DB_FILE "/gdb-sqlite", &l_db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK,
+                   "Open SQLite test connection");
+    dap_assert_PIF(sqlite3_exec(l_db,
+                   "CREATE TABLE rollback_test(driver_key BLOB PRIMARY KEY, key TEXT UNIQUE, "
+                   "flags INTEGER, value BLOB, sign BLOB, CHECK (key <> 'reserved'));", NULL, NULL, NULL) == SQLITE_OK,
+                   "Create SQLite test table with reserved key");
+    sqlite3_close(l_db);
+    dap_store_obj_t l_objs[] = {
+        { .group = "rollback_test", .key = "ordinary", .timestamp = 1, .crc = 1 },
+        { .group = "rollback_test", .key = "reserved", .timestamp = 2, .crc = 2 },
+    };
+    dap_assert_PIF(dap_global_db_driver_apply_group_atomic(l_objs, 2), "Report SQLite constraint failure");
+    dap_assert_PIF(!dap_global_db_driver_is(l_objs[0].group, l_objs[0].key), "SQLite rolled back the first write");
+    dap_assert_PIF(!dap_global_db_driver_apply_group_atomic(l_objs, 1), "SQLite transaction works again after rollback");
+}
+#endif
+
+static void s_test_atomic_group(const char *a_driver)
+{
+    char l_group[] = "group.atomic.\"quoted\"";
+    byte_t l_empty = 0;
+    dap_store_obj_t l_objs[] = {
+        { .group = l_group, .key = "owner's entry", .timestamp = 1, .crc = 1 },
+        { .group = l_group, .key = "empty", .value = &l_empty, .timestamp = 2, .crc = 2 },
+    };
+    dap_assert_PIF(!dap_global_db_driver_init(a_driver, DB_FILE), "Initialize atomic test backend");
+    l_objs[1].group = "group.atomic.other";
+    dap_assert_PIF(dap_global_db_driver_apply_group_atomic(l_objs, 2), "Reject mixed-group batch");
+    dap_assert_PIF(!dap_global_db_driver_is(l_group, l_objs[0].key), "Rejected batch left no record");
+    l_objs[1].group = l_group;
+    dap_assert_PIF(!dap_global_db_driver_apply_group_atomic(l_objs, 2), "Commit new group and both records");
+    dap_assert_PIF(dap_global_db_driver_is(l_group, l_objs[0].key), "Quoted key and group round trip");
+    dap_store_obj_t *l_empty_obj = dap_global_db_driver_read(l_group, l_objs[1].key, NULL, true);
+    dap_assert_PIF(l_empty_obj && !l_empty_obj->value_len, "Empty value round trip");
+    dap_store_obj_free_one(l_empty_obj);
+#ifdef DAP_CHAIN_GDB_ENGINE_SQLITE
+    if (!strcmp(a_driver, "sqlite"))
+        s_test_sqlite_group_rollback();
+#endif
+    dap_global_db_driver_deinit();
+}
+
+#ifdef DAP_CHAIN_GDB_ENGINE_MDBX
+static void s_test_mdbx_start_failure(void)
+{
+    dap_assert_PIF(!dap_mkdir_with_parents(DB_FILE), "Create test storage root");
+    FILE *l_conf = fopen(DB_FILE "/geometry.cfg", "w");
+    dap_assert_PIF(l_conf != NULL, "Open test MDBX configuration");
+    fputs("[global_db]\nmdbx_upper_limit_of_db_size=-1\n", l_conf);
+    fclose(l_conf);
+    dap_assert_PIF(!dap_config_init(DB_FILE), "Initialize test configuration");
+    g_config = dap_config_open("geometry");
+    dap_assert_PIF(g_config != NULL, "Load test MDBX configuration");
+    dap_assert_PIF(dap_global_db_driver_init("mdbx", DB_FILE), "Out-of-range MDBX geometry is rejected");
+    dap_assert_PIF(!*dap_global_db_driver_get_name(), "Failed MDBX init did not activate another driver");
+    dap_config_close(g_config);
+    g_config = NULL;
+    dap_config_deinit();
+
+    // A directory where MDBX expects its data file forces a normal open failure.
+    dap_assert_PIF(!dap_mkdir_with_parents(DB_FILE "/gdb-mdbx/mdbx.dat"), "Create test path conflict");
+    dap_assert_PIF(dap_global_db_driver_init("mdbx", DB_FILE), "MDBX open failure reaches caller");
+    dap_assert_PIF(!*dap_global_db_driver_get_name(), "Failed MDBX open did not select SQLite");
+    dap_assert_PIF(!dap_file_test(DB_FILE "/gdb-sqlite"), "Failed MDBX open did not create SQLite data");
+    dap_rm_rf(DB_FILE "/gdb-mdbx");
+}
+
+static void s_test_mdbx_group_rollback(void)
+{
+    dap_global_db_driver_callbacks_t l_cb = {0};
+    dap_assert_PIF(!dap_global_db_driver_mdbx_init(DB_FILE "/rollback-mdbx", &l_cb), "Open MDBX rollback test environment");
+    dap_store_obj_t l_obj = { .group = "rollback_test", .key = "ordinary", .timestamp = 1, .crc = 1 };
+    dap_assert_PIF(!l_cb.transaction_start(), "Begin MDBX transaction");
+    dap_assert_PIF(!l_cb.apply_store_obj(&l_obj), "Write to new MDBX group");
+    dap_assert_PIF(!l_cb.transaction_end(false), "Abort MDBX transaction");
+    dap_assert_PIF(!l_cb.is_obj(l_obj.group, l_obj.key), "Aborted MDBX write is not visible");
+    dap_assert_PIF(!l_cb.transaction_start(), "Begin another MDBX transaction");
+    dap_assert_PIF(!l_cb.apply_store_obj(&l_obj), "Recreate MDBX group after rollback");
+    dap_assert_PIF(!l_cb.transaction_end(true), "Commit MDBX transaction");
+    dap_assert_PIF(l_cb.is_obj(l_obj.group, l_obj.key), "Committed MDBX write is visible");
+    dap_assert_PIF(!l_cb.deinit(), "Close MDBX rollback test environment");
+}
+#endif
+
+static int s_test_atomic_only(void)
+{
+    size_t l_count = sizeof(s_db_types) / sizeof(*s_db_types) - 1;
+    dap_assert_PIF(l_count, "Use minimum 1 DB driver");
+    dap_assert_PIF(!dap_dir_test(DB_FILE) && !dap_file_test(DB_FILE),
+                   "Run --atomic-only from an empty test directory");
+#ifdef DAP_CHAIN_GDB_ENGINE_MDBX
+    s_test_mdbx_start_failure();
+    s_test_mdbx_group_rollback();
+#endif
+    for (size_t i = 0; i < l_count; ++i)
+        s_test_atomic_group(s_db_types[i]);
+    dap_rm_rf(DB_FILE);
+    dap_pass_msg("Atomic group tests");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     dap_log_level_set(L_WARNING);
     dap_log_set_external_output(LOGGER_OUTPUT_STDOUT, NULL);
+    if (argc == 2 && !strcmp(argv[1], "--atomic-only"))
+        return s_test_atomic_only();
     size_t l_db_count = sizeof(s_db_types) / sizeof(char *) - 1;
     dap_assert_PIF(l_db_count, "Use minimum 1 DB driver");
     g_dap_global_db_debug_more = true;
