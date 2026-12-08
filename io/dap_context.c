@@ -85,6 +85,7 @@
 #include "dap_list.h"
 #include "dap_events.h"
 #include "dap_proc_thread.h"
+#include "dap_timerfd.h"
 #include "dap_worker.h"
 
 static _Thread_local dap_context_t *s_context = NULL;
@@ -413,7 +414,14 @@ int dap_worker_thread_loop(dap_context_t * a_context)
                 }
                 break;
             default:
-                l_cur = (dap_events_socket_t*)ol_entries[i].lpCompletionKey;
+                if (!ol && (ol_entries[i].lpCompletionKey & DAP_IOCP_TIMER_TICK)) {
+                    l_cur = dap_context_find(a_context, (dap_events_socket_uuid_t)(ol_entries[i].lpCompletionKey >> 1));
+                    if (!l_cur || l_cur->type != DESCRIPTOR_TYPE_TIMER ||
+                            ((dap_timerfd_t *)l_cur->_inheritor)->arm_generation != l_bytes)
+                        continue; // timer deleted or reset after it posted this tick
+                    l_bytes = 0;
+                } else
+                    l_cur = (dap_events_socket_t*)ol_entries[i].lpCompletionKey;
                 if ( !l_cur ) {
                     log_it(L_ERROR, "Completion with null key! Dump it");
                     continue;
@@ -1079,9 +1087,18 @@ int dap_worker_thread_loop(dap_context_t * a_context)
 #ifdef DAP_OS_WINDOWS
                         l_bytes_read = dap_recvfrom(l_cur->socket, NULL, 0);
 #elif defined(DAP_OS_LINUX)
-                        uint64_t val;
-                        if (read(l_cur->fd, &val, 8) < 0 && errno != EAGAIN)
-                            log_it(L_ERROR, "Timerfd read error: %s", dap_strerror(errno));
+                        uint64_t l_expirations;
+                        ssize_t l_read;
+                        do {
+                            l_read = read(l_cur->fd, &l_expirations, sizeof(l_expirations));
+                        } while (l_read < 0 && errno == EINTR);
+                        if (l_read != (ssize_t)sizeof(l_expirations)) {
+                            if (l_read < 0 && errno == EAGAIN)
+                                break; // an earlier callback reset an already selected timer
+                            log_it(L_ERROR, "Can't read timerfd: %s", l_read < 0 ? dap_strerror(errno) : "short read");
+                            l_cur->flags |= DAP_SOCK_SIGNAL_CLOSE;
+                            break;
+                        }
 #endif
                         if (l_cur->callbacks.timer_callback)
                             l_cur->callbacks.timer_callback(l_cur);
@@ -2027,6 +2044,10 @@ dap_events_socket_t * dap_context_create_event(dap_context_t * a_context, dap_ev
     dap_events_socket_t * l_es = DAP_NEW_Z(dap_events_socket_t); if (!l_es) return NULL;
     l_es->buf_out_size_max = l_es->buf_in_size_max = 1;
     l_es->buf_out = DAP_NEW_Z_SIZE(byte_t, l_es->buf_out_size_max);
+    if (!l_es->buf_out) {
+        DAP_DELETE(l_es);
+        return NULL;
+    }
     l_es->type = DESCRIPTOR_TYPE_EVENT;
     l_es->uuid = dap_new_es_id();
 

@@ -1,17 +1,12 @@
 project(server_io_test)
 
-if ( NOT ( TARGET dap_test ) )
-    add_subdirectory(libdap-test)
-endif()
-
-file(GLOB DAP_IO_TEST_SOURCES *.c)
-file(GLOB DAP_IO_TEST_HEADERS *.h)
-
-add_executable(${PROJECT_NAME} ${DAP_IO_TEST_SOURCES} ${DAP_IO_TEST_HEADERS})
-
-target_link_libraries(${PROJECT_NAME} dap_test dap_core dap_crypto dap_io)
+# Only compile the scheduler regression that the test runner invokes. The
+# legacy network-monitor and traffic fixtures are not part of this test.
+add_executable(${PROJECT_NAME} main.c)
+target_link_libraries(${PROJECT_NAME} PRIVATE dap_io)
 
 add_test(
     NAME server_io_test
     COMMAND server_io_test
 )
+set_tests_properties(server_io_test PROPERTIES TIMEOUT 20)

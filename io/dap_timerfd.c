@@ -83,15 +83,11 @@ static void CALLBACK s_windows_timer_callback(void *a_arg, UNUSED_ARG BOOLEAN a_
 {
     dap_timerfd_t *l_timerfd = a_arg;
 #ifdef DAP_EVENTS_CAPS_IOCP
-    dap_overlapped_t *l_op = DAP_NEW_Z(dap_overlapped_t);
-    if (l_op) {
-        l_op->op = io_read;
-        if (PostQueuedCompletionStatus(l_timerfd->worker->context->iocp, 0,
-                                       (ULONG_PTR)l_timerfd->esocket_uuid, &l_op->ol))
-            return;
-        DAP_DELETE(l_op);
-    }
-    log_it(L_ERROR, "Can't post timer completion");
+    // The aligned pointer keys for ordinary wakes cannot be mistaken for this
+    // tagged UUID. No allocation or timer pointer is queued.
+    if (!PostQueuedCompletionStatus(l_timerfd->worker->context->iocp, l_timerfd->arm_generation,
+                                    ((ULONG_PTR)l_timerfd->esocket_uuid << 1) | DAP_IOCP_TIMER_TICK, NULL))
+        log_it(L_ERROR, "Can't post timer completion: %lu", GetLastError());
 #else
     char l_signal = 0;
     if (dap_sendto(l_timerfd->events_socket->socket, l_timerfd->port, &l_signal, sizeof(l_signal)) == SOCKET_ERROR)
@@ -103,6 +99,12 @@ static int s_windows_timer_arm(dap_timerfd_t *a_timer)
 {
     if (a_timer->timeout_ms > UINT32_MAX)
         return EINVAL;
+#ifdef DAP_EVENTS_CAPS_IOCP
+    if ((uint64_t)a_timer->esocket_uuid > ((ULONG_PTR)-1 >> 1))
+        return EOVERFLOW;
+    if (!a_timer->arm_generation)
+        a_timer->arm_generation = 1;
+#endif
     return CreateTimerQueueTimer(&a_timer->th, hTimerQueue, s_windows_timer_callback,
                                  a_timer, (DWORD)a_timer->timeout_ms, 0, WT_EXECUTEONLYONCE) ? 0 : (int)GetLastError();
 }
@@ -128,13 +130,41 @@ static void s_timerfd_delete_callback(dap_events_socket_t *a_es, UNUSED_ARG void
 static int s_timerfd_attach(dap_worker_t *a_worker, dap_timerfd_t *a_timer)
 {
     a_timer->worker = a_worker;
-    int l_ret = dap_worker_add_events_socket_unsafe(a_worker, a_timer->events_socket);
-#ifdef DAP_OS_WINDOWS
-    if (!l_ret && (l_ret = s_windows_timer_arm(a_timer)))
-        dap_context_remove(a_timer->events_socket);
-#endif
-    return l_ret;
+    return dap_worker_add_events_socket_unsafe(a_worker, a_timer->events_socket);
 }
+
+static void s_timerfd_discard_legacy(void *a_arg)
+{
+    dap_timerfd_t *l_timer = a_arg;
+    dap_events_socket_delete_unsafe(l_timer->events_socket, false);
+}
+
+static void s_timerfd_close_legacy(void *a_arg)
+{
+    dap_timerfd_t *l_timer = a_arg;
+    // Unlike the checked UUID API, an old caller may still read the returned
+    // pointer at shutdown. Close its descriptor without freeing the handle.
+    dap_events_socket_descriptor_close(l_timer->events_socket);
+    l_timer->events_socket->flags |= DAP_SOCK_SIGNAL_CLOSE;
+}
+
+static void s_timerfd_attach_legacy(void *a_arg)
+{
+    dap_timerfd_t *l_timer = a_arg;
+    int l_ret = s_timerfd_attach(dap_worker_get_current(), l_timer);
+    if (l_ret) {
+        s_timerfd_close_legacy(l_timer);
+        log_it(L_WARNING, "Can't register legacy timer "DAP_FORMAT_ESOCKET_UUID": error %d", l_timer->esocket_uuid, l_ret);
+    }
+}
+
+#ifdef DAP_OS_WINDOWS
+// Used by direct owner registration and by the legacy worker add queue.
+int dap_timerfd_arm_on_worker_unsafe(dap_timerfd_t *a_timer)
+{
+    return s_windows_timer_arm(a_timer);
+}
+#endif
 
 
 /**
@@ -163,7 +193,10 @@ dap_timerfd_t* dap_timerfd_start_on_worker(dap_worker_t * a_worker, uint64_t a_t
     } else {
         // Legacy async start returns a reactor-owned pointer. Use the checked
         // owner/UUID API where registration and lifetime must be known.
-        dap_worker_add_events_socket(a_worker, l_timerfd->events_socket);
+        if (dap_worker_exec_callback_on_ex(a_worker, s_timerfd_attach_legacy, l_timerfd, s_timerfd_close_legacy)) {
+            s_timerfd_discard_legacy(l_timerfd);
+            return NULL;
+        }
     }
     return l_timerfd;
 }
@@ -313,10 +346,16 @@ static int s_timerfd_reset(dap_timerfd_t *a_timerfd)
            l_es->kqueue_base_fflags, l_es->kqueue_data, l_es);
     return kevent(l_es->context->kqueue_fd, &l_event, 1, NULL, 0, NULL) < 0 ? errno : 0;
 #elif defined DAP_OS_WINDOWS
-    // Keep the handle on reset: deleting/recreating could leave an old
-    // completion with the same UUID or race a timer-queue callback.
-    return ChangeTimerQueueTimer(hTimerQueue, a_timerfd->th, (DWORD)a_timerfd->timeout_ms, 0)
-        ? 0 : (int)GetLastError();
+    // An expired one-shot cannot be reliably reset with ChangeTimerQueueTimer.
+    if (!DeleteTimerQueueTimer(hTimerQueue, a_timerfd->th, INVALID_HANDLE_VALUE))
+        return (int)GetLastError();
+    a_timerfd->th = NULL;
+#ifdef DAP_EVENTS_CAPS_IOCP
+    // Ignore any tick already posted before this reset, including one in the
+    // reactor's current batch, by comparing its generation on delivery.
+    ++a_timerfd->arm_generation;
+#endif
+    return s_windows_timer_arm(a_timerfd);
 #else
 #error "No timer reset realization for your platform"
 #endif

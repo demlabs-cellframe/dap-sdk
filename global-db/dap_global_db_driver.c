@@ -80,8 +80,12 @@ static dap_global_db_driver_callbacks_t s_drv_callback;                         
 int dap_global_db_driver_init(const char *a_driver_name, const char *a_filename_db)
 {
     int l_ret = -1;
-    if (!a_driver_name || !a_filename_db || !*a_filename_db || strlen(a_driver_name) >= sizeof(s_used_driver))
+    if (!a_driver_name || !*a_driver_name || !a_filename_db || !*a_filename_db ||
+            strlen(a_driver_name) >= sizeof(s_used_driver))
         return -EINVAL;
+    char l_driver_name[sizeof(s_used_driver)];
+    dap_strncpy(l_driver_name, a_driver_name, sizeof(l_driver_name) - 1);
+    a_driver_name = l_driver_name;
     if (s_used_driver[0])
         dap_global_db_driver_deinit();
 

@@ -805,16 +805,20 @@ void dap_events_socket_event_proc_input_unsafe(dap_events_socket_t *a_esocket)
     if (a_esocket->callbacks.event_callback ){
 #if defined(DAP_EVENTS_CAPS_EVENT_EVENTFD )
         eventfd_t l_value;
-        if(eventfd_read( a_esocket->fd, &l_value)==0 ){ // would block if not ready
-            a_esocket->callbacks.event_callback(a_esocket, l_value);
-        }else if ( (errno != EAGAIN) && (errno != EWOULDBLOCK) )
-            log_it(L_WARNING, "Can't read packet from event fd, error %d: \"%s\"", errno, dap_strerror(errno));
-        else
-            return; // do nothing
-#elif defined DAP_EVENTS_CAPS_WEPOLL
-        u_short l_value;
         int l_ret;
-        switch (l_ret = dap_recvfrom(a_esocket->socket, &l_value, sizeof(char))) {
+        do {
+            l_ret = eventfd_read(a_esocket->fd, &l_value);
+        } while (l_ret && errno == EINTR);
+        if (!l_ret)
+            a_esocket->callbacks.event_callback(a_esocket, l_value);
+        else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            log_it(L_WARNING, "Can't read packet from event fd, error %d: \"%s\"", errno, dap_strerror(errno));
+            a_esocket->flags |= DAP_SOCK_SIGNAL_CLOSE;
+        }
+#elif defined DAP_EVENTS_CAPS_WEPOLL
+        u_short l_value = 0;
+        int l_ret;
+        switch (l_ret = dap_recvfrom(a_esocket->socket, &l_value, sizeof(l_value))) {
         case SOCKET_ERROR:
             log_it(L_CRITICAL, "Can't read from event socket, error: %d", WSAGetLastError());
             break;
@@ -1060,7 +1064,8 @@ int dap_events_socket_event_signal( dap_events_socket_t * a_es, uint64_t a_value
         else
             return 1;
 #elif defined DAP_EVENTS_CAPS_WEPOLL
-    return dap_sendto(a_es->socket, a_es->port, NULL, 0) == SOCKET_ERROR ? WSAGetLastError() : NO_ERROR;
+    u_short l_value = (u_short)a_value;
+    return dap_sendto(a_es->socket, a_es->port, &l_value, sizeof(l_value)) == SOCKET_ERROR ? WSAGetLastError() : NO_ERROR;
 #elif defined (DAP_EVENTS_CAPS_IOCP)
     return PostQueuedCompletionStatus(a_es->context->iocp, a_value, (ULONG_PTR)a_es, NULL) ? NO_ERROR : GetLastError();
 #elif defined (DAP_EVENTS_CAPS_KQUEUE)

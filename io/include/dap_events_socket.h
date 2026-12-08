@@ -101,6 +101,7 @@ typedef struct queue_entry {
 #elif defined (DAP_EVENTS_CAPS_IOCP)
 #include <mswsock.h>
 #define MAX_IOCP_ENTRIES 255 // Maximum count of IOCP entries to fetch at once
+#define DAP_IOCP_TIMER_TICK ((ULONG_PTR)1) // Low bit tags a timer key (other NULL-OVERLAPPED keys are aligned pointers)
 #elif defined (DAP_EVENTS_CAPS_EPOLL)
 #include <sys/epoll.h>
 #define EPOLL_HANDLE  int

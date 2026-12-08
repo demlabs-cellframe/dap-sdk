@@ -9,3 +9,8 @@ add_test(
 		NAME global_db_test
 		COMMAND global_db_test
 )
+
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/atomic")
+add_test(NAME global_db_atomic_group
+         COMMAND global_db_test --atomic-only
+         WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/atomic")

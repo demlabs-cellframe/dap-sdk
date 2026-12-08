@@ -85,6 +85,17 @@ static void s_callback_event(dap_events_socket_t *a_es, UNUSED_ARG uint64_t a_va
     s_worker_callbacks_finish(l_list, !a_es->context->signal_exit);
 }
 
+static void s_callback_event_delete(dap_events_socket_t *a_es, UNUSED_ARG void *a_arg)
+{
+    dap_worker_t *l_worker = a_es->worker;
+    pthread_mutex_lock(&s_callbacks_lock);
+    l_worker->callback_event = NULL;
+    dap_worker_msg_callback_t *l_list = l_worker->callbacks_head;
+    l_worker->callbacks_head = l_worker->callbacks_tail = NULL;
+    pthread_mutex_unlock(&s_callbacks_lock);
+    s_worker_callbacks_finish(l_list, false);
+}
+
 dap_worker_t *dap_worker_get_current() {
     return s_worker;
 }
@@ -180,8 +191,15 @@ int dap_worker_context_callback_started(dap_context_t * a_context, void *a_arg)
     l_worker->queue_callback = dap_context_create_queue(a_context, s_queue_callback_callback);
     a_context->event_exit = dap_context_create_event(a_context, s_event_exit_callback);
     dap_events_socket_t *l_event = dap_context_create_event(a_context, s_callback_event);
-    if (!l_event || !a_context->event_exit)
+    if (!l_event || !a_context->event_exit) {
+        if (l_event)
+            dap_events_socket_remove_and_delete_unsafe(l_event, false);
+        if (a_context->event_exit)
+            dap_events_socket_remove_and_delete_unsafe(a_context->event_exit, false);
+        a_context->event_exit = NULL;
         return -1;
+    }
+    l_event->callbacks.delete_callback = s_callback_event_delete;
     pthread_mutex_lock(&s_callbacks_lock);
     l_worker->callback_event = l_event;
     pthread_mutex_unlock(&s_callbacks_lock);
@@ -201,21 +219,15 @@ int dap_worker_context_callback_stopped(dap_context_t *a_context, void *a_arg)
 {
     dap_return_val_if_fail(a_context && a_arg, -1);
     dap_worker_t *l_worker = a_arg;
-    pthread_mutex_lock(&s_callbacks_lock);
-    dap_events_socket_t *l_event = l_worker->callback_event;
-    l_worker->callback_event = NULL;
-    dap_worker_msg_callback_t *l_list = l_worker->callbacks_head;
-    l_worker->callbacks_head = l_worker->callbacks_tail = NULL;
-    pthread_mutex_unlock(&s_callbacks_lock);
-    s_worker_callbacks_finish(l_list, false);
-    if (l_event)
-        dap_events_socket_remove_and_delete_unsafe(l_event, false);
+    if (l_worker->callback_event)
+        dap_events_socket_remove_and_delete_unsafe(l_worker->callback_event, false);
 
     dap_events_socket_t *l_es, *l_tmp;
     HASH_ITER(hh, a_context->esockets, l_es, l_tmp) {
         // Legacy timer pointers may still be read by module deinit; drain only
         // checked timers, whose users hold UUIDs rather than reactor storage.
-        if (l_es->type == DESCRIPTOR_TYPE_TIMER && ((dap_timerfd_t *)l_es->_inheritor)->managed)
+        if (l_es->type == DESCRIPTOR_TYPE_TIMER && l_es->_inheritor &&
+                (((dap_timerfd_t *)l_es->_inheritor)->managed || l_es->_inheritor == l_worker->timer_check_activity))
             dap_timerfd_delete_on_worker_unsafe(l_worker, l_es->uuid);
     }
     dap_context_remove(a_context->event_exit);
@@ -228,6 +240,13 @@ int dap_worker_context_callback_stopped(dap_context_t *a_context, void *a_arg)
 int dap_worker_add_events_socket_unsafe(dap_worker_t *a_worker, dap_events_socket_t *a_esocket)
 {
     int err = dap_context_add(a_worker->context, a_esocket);
+#ifdef DAP_OS_WINDOWS
+    if (!err && a_esocket->type == DESCRIPTOR_TYPE_TIMER) {
+        err = dap_timerfd_arm_on_worker_unsafe(a_esocket->_inheritor);
+        if (err)
+            dap_context_remove(a_esocket);
+    }
+#endif
     if (!err) {
         switch (a_esocket->type) {
         case DESCRIPTOR_TYPE_SOCKET_RAW:
