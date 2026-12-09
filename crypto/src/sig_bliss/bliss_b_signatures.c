@@ -731,7 +731,9 @@ int32_t bliss_b_verify(const bliss_signature_t *signature,  const bliss_public_k
     uint8_t *hash = NULL;
     size_t hash_sz;
 
-    assert(public_key->kind == signature->kind);
+    if (!signature || !public_key || public_key->kind != signature->kind) {
+        return BLISS_B_BAD_ARGS;
+    }
   
     if (! bliss_params_init(&p, public_key->kind)) {
         return BLISS_B_BAD_ARGS;
@@ -909,6 +911,15 @@ int32_t bliss_b_verify(const bliss_signature_t *signature,  const bliss_public_k
   /* v += (q/q+2) * c */
     for (i = 0; i < kappa; i++) {
         idx = c_indices[i];
+        if (idx >= n) {
+            retval = BLISS_B_BAD_DATA;
+            delete_ntt_state(state);
+            free(tz2);
+            free(v);
+            free(indices);
+            free(hash);
+            return retval;
+        }
         v[idx] = smodq(v[idx] + (q * p.one_q2), p.q2); // TODO: store that in parameters?
     }
   

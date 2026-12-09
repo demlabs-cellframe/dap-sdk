@@ -386,8 +386,8 @@ void *dap_enc_sig_falcon_read_signature(const uint8_t* a_buf, size_t a_buflen)
     );
 // out work
     int l_res_check = s_deserialised_sign_check(a_buflen, l_buflen, l_sign->degree, l_sign->kind, l_sign->type);
-    if (l_res_des || l_res_check) {
-        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check );
+    if (l_res_des || l_res_check || l_sign->sig_len != l_sig_len) {
+        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check ? l_res_check : -5);
         DAP_DEL_MULTY(l_sign->sig_data, l_sign);
         return NULL;
     }

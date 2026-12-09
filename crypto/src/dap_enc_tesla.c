@@ -143,8 +143,9 @@ void *dap_enc_sig_tesla_read_signature(const uint8_t *a_buf, size_t a_buflen)
 // out work
     tesla_param_t l_p;
     int l_res_check = tesla_params_init(&l_p, l_sign->kind);
-    if (l_res_des || !l_res_check) {
-        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check );
+    if (l_res_des || !l_res_check || l_buflen != a_buflen ||
+        l_sign->sig_len != l_sig_len || l_sig_len < (uint64_t)l_p.CRYPTO_BYTES) {
+        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : !l_res_check ? -1 : -5);
         DAP_DEL_MULTY(l_sign->sig_data, l_sign);
         return NULL;
     }
@@ -192,8 +193,9 @@ void *dap_enc_sig_tesla_read_private_key(const uint8_t *a_buf, size_t a_buflen)
 // out work
     tesla_param_t l_p;
     int l_res_check = tesla_params_init(&l_p, l_skey->kind);
-    if (l_res_des || !l_res_check) {
-        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check );
+    if (l_res_des || !l_res_check || l_buflen != a_buflen ||
+        l_skey_len != (uint64_t)l_p.CRYPTO_SECRETKEYBYTES) {
+        log_it(L_ERROR,"Error deserialise private key, err code %d", l_res_des ? l_res_des : !l_res_check ? -1 : -5);
         DAP_DEL_MULTY(l_skey->data, l_skey);
         return NULL;
     }
@@ -242,8 +244,9 @@ void *dap_enc_sig_tesla_read_public_key(const uint8_t *a_buf, size_t a_buflen)
 // out work
     tesla_param_t l_p;
     int l_res_check = tesla_params_init(&l_p, l_pkey->kind);
-    if (l_res_des || !l_res_check) {
-        log_it(L_ERROR,"Error deserialise signature, err code %d", l_res_des ? l_res_des : l_res_check );
+    if (l_res_des || !l_res_check || l_buflen != a_buflen ||
+        l_pkey_len != (uint64_t)l_p.CRYPTO_PUBLICKEYBYTES) {
+        log_it(L_ERROR,"Error deserialise public key, err code %d", l_res_des ? l_res_des : !l_res_check ? -1 : -5);
         DAP_DEL_MULTY(l_pkey->data, l_pkey);
         return NULL;
     }

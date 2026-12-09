@@ -5,6 +5,10 @@
 #include "rand/dap_rand.h"
 #include "dap_sign.h"
 #include "dap_enc.h"
+#include "dap_enc_sphincsplus.h"
+#include "dap_enc_bliss.h"
+#include "dap_enc_tesla.h"
+#include "dap_enc_kyber.h"
 
 #define LOG_TAG "dap_crypto_enc_tests"
 #define DAP_CHAIN_ATOM_MAX_SIZE (256 * 1024) // 256 KB
@@ -508,9 +512,122 @@ static void test_serialize_deserialize_pub_priv(dap_enc_key_type_t key_type)
     unlink(TEST_SER_FILE_NAME);
 }
 
+static void test_malformed_sig_deserialization(void)
+{
+    dap_print_module_name("malformed PQC sig deserialization");
+    // Falcon: buffer has 4 bytes of sig_data, but header claims sig_len = 1024
+    {
+        uint8_t l_buf[sizeof(uint64_t) * 2 + sizeof(uint32_t) * 3 + 4] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint32_t l_degree = 9; // FALCON_512
+        uint32_t l_kind = 1;   // FALCON_COMPRESSED
+        uint32_t l_type = 0;   // FALCON_DYNAMIC
+        uint64_t l_sig_len = 1024;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + 8, &l_degree, sizeof(l_degree));
+        memcpy(l_buf + 12, &l_kind, sizeof(l_kind));
+        memcpy(l_buf + 16, &l_type, sizeof(l_type));
+        memcpy(l_buf + 20, &l_sig_len, sizeof(l_sig_len));
+        size_t l_in_len = sizeof(l_buf);
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_FALCON, l_buf, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject Falcon signature with mismatched sig_len");
+    }
+    // SPHINCS+: buffer has 4 bytes of sig_data, but header claims sig_len = 65536
+    {
+        dap_enc_key_t *l_key = dap_enc_key_new_generate(DAP_ENC_KEY_TYPE_SIG_SPHINCSPLUS, NULL, 0, NULL, 0, 0);
+        dap_assert_PIF(l_key != NULL, "Generate SPHINCS+ key for malformed sig test");
+        sphincsplus_base_params_t l_params = ((sphincsplus_public_key_t *)l_key->pub_key_data)->params;
+        uint8_t l_buf[sizeof(uint64_t) * 2 + sizeof(sphincsplus_base_params_t) + 4] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint64_t l_sig_len = 65536;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + sizeof(uint64_t), &l_params, sizeof(l_params));
+        memcpy(l_buf + sizeof(uint64_t) + sizeof(l_params), &l_sig_len, sizeof(l_sig_len));
+        size_t l_in_len = sizeof(l_buf);
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_SPHINCSPLUS, l_buf, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject SPHINCS+ signature with mismatched sig_len");
+        dap_enc_key_delete(l_key);
+    }
+    // BLISS: truncated signature buffer (12 bytes) with valid header
+    {
+        uint8_t l_buf[sizeof(uint64_t) + sizeof(uint32_t)] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint32_t l_kind = BLISS_B_4;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + sizeof(uint64_t), &l_kind, sizeof(l_kind));
+        size_t l_in_len = sizeof(l_buf);
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_BLISS, l_buf, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject truncated BLISS signature");
+    }
+    // BLISS: out-of-bounds challenge index in serialized signature and bliss_b_verify
+    {
+        dap_enc_key_t *l_key = dap_enc_key_new_generate(DAP_ENC_KEY_TYPE_SIG_BLISS, NULL, 0, NULL, 0, 0);
+        dap_assert_PIF(l_key != NULL, "Generate BLISS key for OOB challenge index test");
+        bliss_signature_t l_sig = {0};
+        const char *l_msg = "test";
+        dap_assert_PIF(l_key->sign_get(l_key, l_msg, 4, &l_sig, sizeof(l_sig)) == 0, "Sign BLISS message");
+        size_t l_ser_len = 0;
+        uint8_t *l_ser = dap_enc_sig_bliss_write_signature(&l_sig, &l_ser_len);
+        dap_assert_PIF(l_ser != NULL && l_ser_len > sizeof(uint32_t), "Serialize BLISS signature");
+        // Corrupt first challenge index c[0] to >= n
+        bliss_param_t l_p;
+        dap_assert_PIF(bliss_params_init(&l_p, l_sig.kind), "Init BLISS params");
+        uint32_t l_oob_idx = l_p.n + 100;
+        size_t l_c_offset = sizeof(uint64_t) + sizeof(uint32_t) + 2 * (size_t)l_p.n * sizeof(int32_t);
+        memcpy(l_ser + l_c_offset, &l_oob_idx, sizeof(l_oob_idx));
+        size_t l_in_len = l_ser_len;
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_BLISS, l_ser, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject BLISS signature with OOB challenge index");
+        // Also verify bliss_b_verify directly rejects OOB index and mismatched kind
+        l_sig.c[0] = l_oob_idx;
+        dap_assert_PIF(bliss_b_verify(&l_sig, l_key->pub_key_data, (const uint8_t *)l_msg, 4) != BLISS_B_NO_ERROR,
+                       "bliss_b_verify rejects OOB challenge index");
+        l_sig.c[0] = 0;
+        l_sig.kind = BLISS_B_0;
+        dap_assert_PIF(bliss_b_verify(&l_sig, l_key->pub_key_data, (const uint8_t *)l_msg, 4) != BLISS_B_NO_ERROR,
+                       "bliss_b_verify rejects mismatched signature kind");
+        DAP_DELETE(l_ser);
+        bliss_signature_delete(&l_sig);
+        dap_enc_key_delete(l_key);
+    }
+    // qTESLA: buffer has 4 bytes of sig_data, but header claims sig_len = 4000
+    {
+        uint8_t l_buf[sizeof(uint64_t) * 2 + sizeof(uint32_t) + 4] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint32_t l_kind = 2; // HEURISTIC_MAX_SECURITY_AND_MAX_SPEED
+        uint64_t l_sig_len = 4000;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + sizeof(uint64_t), &l_kind, sizeof(l_kind));
+        memcpy(l_buf + sizeof(uint64_t) + sizeof(uint32_t), &l_sig_len, sizeof(l_sig_len));
+        size_t l_in_len = sizeof(l_buf);
+        uint8_t *l_res = dap_enc_key_deserialize_sign(DAP_ENC_KEY_TYPE_SIG_TESLA, l_buf, &l_in_len);
+        dap_assert_PIF(l_res == NULL, "Reject qTESLA signature with mismatched sig_len");
+    }
+    // qTESLA: truncated public key buffer
+    {
+        uint8_t l_buf[sizeof(uint64_t) + sizeof(uint32_t) + 4] = {0};
+        uint64_t l_buflen = sizeof(l_buf);
+        uint32_t l_kind = 2;
+        memcpy(l_buf, &l_buflen, sizeof(l_buflen));
+        memcpy(l_buf + sizeof(uint64_t), &l_kind, sizeof(l_kind));
+        void *l_pk = dap_enc_sig_tesla_read_public_key(l_buf, sizeof(l_buf));
+        dap_assert_PIF(l_pk == NULL, "Reject truncated qTESLA public key");
+    }
+    // Kyber512: decapsulation on key without secret key (_inheritor == NULL)
+    {
+        dap_enc_key_t *l_key = dap_enc_key_new(DAP_ENC_KEY_TYPE_KEM_KYBER512);
+        dap_assert_PIF(l_key != NULL, "Create empty Kyber512 key");
+        uint8_t l_ct[KYBER_CIPHERTEXTBYTES] = {0};
+        size_t l_ss_len = l_key->gen_alice_shared_key(l_key, NULL, sizeof(l_ct), l_ct);
+        dap_assert_PIF(l_ss_len == 0, "Reject Kyber512 decapsulation without secret key");
+        dap_enc_key_delete(l_key);
+    }
+}
+
 void dap_enc_tests_run() {
     dap_print_module_name("dap_enc");
     dap_init_test_case();
+    test_malformed_sig_deserialization();
     test_encode_decode_raw(500);
     test_encode_decode_raw_b64(500);
     test_encode_decode_raw_b64_url_safe(500);

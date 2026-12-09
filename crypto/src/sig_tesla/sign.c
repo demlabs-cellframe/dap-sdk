@@ -878,10 +878,16 @@ int tesla_crypto_sign( tesla_signature_t *sig, const unsigned char *m, unsigned 
 ************************************************************/
 int tesla_crypto_sign_open( tesla_signature_t *sig, const unsigned char *m, unsigned long long mlen, const tesla_public_key_t * public_key)
 {
-    assert(public_key->kind == sig->kind);
+    if (!sig || !public_key || public_key->kind != sig->kind)
+        return -1;
 
-    tesla_param_t *p = malloc(sizeof(tesla_param_t));;
-    if (! tesla_params_init( p, public_key->kind))  return -1;
+    tesla_param_t *p = malloc(sizeof(tesla_param_t));
+    if (!p)
+        return -1;
+    if (! tesla_params_init( p, public_key->kind)) {
+        free(p);
+        return -1;
+    }
 
     if (sig->sig_len < p->CRYPTO_BYTES) {
         free(p);
