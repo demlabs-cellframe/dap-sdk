@@ -118,7 +118,8 @@ size_t dap_enc_kyber512_gen_alice_shared_key(dap_enc_key_t *a_alice_key, UNUSED_
                                size_t a_cypher_msg_size, uint8_t *a_cypher_msg)
 {
 // sanity check
-    dap_return_val_if_pass(!a_alice_key || !a_cypher_msg || a_cypher_msg_size < CRYPTO_CIPHERTEXTBYTES, 0);
+    dap_return_val_if_pass(!a_alice_key || !a_alice_key->_inheritor || a_alice_key->_inheritor_size < CRYPTO_SECRETKEYBYTES ||
+                           !a_cypher_msg || a_cypher_msg_size < CRYPTO_CIPHERTEXTBYTES, 0);
 // memory alloc
     uint8_t *l_shared_key = DAP_NEW_Z_SIZE_RET_VAL_IF_FAIL(uint8_t, CRYPTO_BYTES, 0);
 // crypto calc

@@ -181,6 +181,15 @@ void *dap_enc_sig_bliss_read_signature(const uint8_t *a_buf, size_t a_buflen)
     if(!bliss_params_init(&p, kind))
         return NULL ;
 
+    uint64_t l_expected_len = sizeof(uint64_t) + sizeof(uint32_t)
+                              + (uint64_t)p.n * sizeof(int32_t) * 2
+                              + (uint64_t)p.kappa * sizeof(int32_t);
+    if (a_buflen != l_expected_len) {
+        log_it(L_ERROR, "::read_signature() Buflen %zu does not match expected size %"DAP_UINT64_FORMAT_U,
+               a_buflen, l_expected_len);
+        return NULL;
+    }
+
     bliss_signature_t* l_sign = DAP_NEW(bliss_signature_t);
     if (!l_sign) {
         log_it(L_CRITICAL, "%s", c_error_memory_alloc);
@@ -190,12 +199,24 @@ void *dap_enc_sig_bliss_read_signature(const uint8_t *a_buf, size_t a_buflen)
     l_sign->z1 = DAP_NEW_SIZE(int32_t, p.n * sizeof(int32_t));
     l_sign->z2 = DAP_NEW_SIZE(int32_t, p.n * sizeof(int32_t));
     l_sign->c = DAP_NEW_SIZE(unsigned int, p.kappa * sizeof(unsigned int));
+    if (!l_sign->z1 || !l_sign->z2 || !l_sign->c) {
+        log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+        DAP_DEL_MULTY(l_sign->z1, l_sign->z2, l_sign->c, l_sign);
+        return NULL;
+    }
     uint64_t l_shift_mem = sizeof(uint64_t) + sizeof(uint32_t);
     memcpy(l_sign->z1, a_buf + l_shift_mem, p.n * sizeof(int32_t));
     l_shift_mem += p.n * sizeof(int32_t);
     memcpy(l_sign->z2, a_buf + l_shift_mem, p.n * sizeof(int32_t));
     l_shift_mem += p.n * sizeof(int32_t);
     memcpy(l_sign->c, a_buf + l_shift_mem, p.kappa * sizeof(int32_t));
+    for (uint32_t i = 0; i < p.kappa; i++) {
+        if (l_sign->c[i] >= p.n) {
+            log_it(L_ERROR, "::read_signature() Invalid challenge index %u >= %u", l_sign->c[i], p.n);
+            DAP_DEL_MULTY(l_sign->z1, l_sign->z2, l_sign->c, l_sign);
+            return NULL;
+        }
+    }
     return l_sign;
 }
 
@@ -258,6 +279,14 @@ void *dap_enc_sig_bliss_read_private_key(const uint8_t *a_buf, size_t a_buflen)
     if(!bliss_params_init(&p, kind))
         return NULL;
 
+    uint64_t l_expected_len = sizeof(uint64_t) + sizeof(uint32_t)
+                              + (uint64_t)p.n * sizeof(int32_t) * 3;
+    if (a_buflen != l_expected_len) {
+        log_it(L_ERROR, "::read_private_key() Buflen %zu does not match expected size %"DAP_UINT64_FORMAT_U,
+               a_buflen, l_expected_len);
+        return NULL;
+    }
+
     bliss_private_key_t* l_private_key = DAP_NEW(bliss_private_key_t);
     if (!l_private_key) {
         log_it(L_CRITICAL, "%s", c_error_memory_alloc);
@@ -268,6 +297,11 @@ void *dap_enc_sig_bliss_read_private_key(const uint8_t *a_buf, size_t a_buflen)
     l_private_key->s1 = DAP_NEW_SIZE(int32_t, p.n * sizeof(int32_t));
     l_private_key->s2 = DAP_NEW_SIZE(int32_t, p.n * sizeof(int32_t));
     l_private_key->a  = DAP_NEW_SIZE(int32_t, p.n * sizeof(int32_t));
+    if (!l_private_key->s1 || !l_private_key->s2 || !l_private_key->a) {
+        log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+        DAP_DEL_MULTY(l_private_key->s1, l_private_key->s2, l_private_key->a, l_private_key);
+        return NULL;
+    }
     uint64_t l_shift_mem = sizeof(uint64_t) + sizeof(uint32_t);
     memcpy(l_private_key->s1, a_buf + l_shift_mem, p.n * sizeof(int32_t));
     l_shift_mem += p.n * sizeof(int32_t);
@@ -292,6 +326,13 @@ void *dap_enc_sig_bliss_read_public_key(const uint8_t *a_buf, size_t a_buflen)
     bliss_param_t p;
     if(!bliss_params_init(&p, kind))
         return NULL;
+    uint64_t l_expected_len = sizeof(uint64_t) + sizeof(uint32_t)
+                              + (uint64_t)p.n * sizeof(int32_t);
+    if (a_buflen != l_expected_len) {
+        log_it(L_ERROR, "::read_public_key() Buflen %zu does not match expected size %"DAP_UINT64_FORMAT_U,
+               a_buflen, l_expected_len);
+        return NULL;
+    }
     bliss_public_key_t* l_public_key = DAP_NEW(bliss_public_key_t);
     if (!l_public_key) {
         log_it(L_CRITICAL, "%s", c_error_memory_alloc);
