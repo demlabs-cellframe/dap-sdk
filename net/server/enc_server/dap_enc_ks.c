@@ -95,7 +95,8 @@ static void s_ks_evict_stale_locked(void)
     time_t l_now = time(NULL);
     dap_enc_ks_key_t *cur_item, *tmp;
     HASH_ITER(hh, _ks, cur_item, tmp) {
-        if (cur_item->time_created && l_now - cur_item->time_created > DAP_ENC_KS_SESSION_TTL_SEC) {
+        if (!cur_item->refs && cur_item->time_created
+                && l_now - cur_item->time_created > DAP_ENC_KS_SESSION_TTL_SEC) {
             HASH_DEL(_ks, cur_item);
             s_enc_key_free(&cur_item);
             s_ks_count--;
@@ -132,8 +133,28 @@ dap_enc_ks_key_t * dap_enc_ks_find(const char * v_id)
 {
     pthread_mutex_lock(&s_ks_lock);
     dap_enc_ks_key_t * ret = s_ks_find_locked(v_id);
+    if (ret)
+        ++ret->refs;
     pthread_mutex_unlock(&s_ks_lock);
     return ret;
+}
+
+// Release a reference taken by dap_enc_ks_find(). A record removed while it was
+// still borrowed (expiry, explicit delete, shutdown) is freed here, by its last
+// borrower - so no consumer can hold a pointer into freed session key material.
+void dap_enc_ks_put(dap_enc_ks_key_t *a_key)
+{
+    if (!a_key)
+        return;
+    pthread_mutex_lock(&s_ks_lock);
+    if (a_key->refs)
+        --a_key->refs;
+    bool l_free = a_key->orphaned && !a_key->refs;
+    if (l_free) {
+        pthread_mutex_destroy(&a_key->mutex);
+        s_enc_key_free(&a_key);
+    }
+    pthread_mutex_unlock(&s_ks_lock);
 }
 
 dap_enc_key_t * dap_enc_ks_find_http(struct dap_http_client * a_http_client)
@@ -206,8 +227,11 @@ void dap_enc_ks_delete(const char *id)
     if (delItem) {
         HASH_DEL (_ks, delItem);
         s_ks_count--;
-        pthread_mutex_destroy(&delItem->mutex);
-        s_enc_key_free(&delItem);
+        if (!delItem->refs) {
+            pthread_mutex_destroy(&delItem->mutex);
+            s_enc_key_free(&delItem);
+        } else
+            delItem->orphaned = true;   // last dap_enc_ks_put() frees it
         pthread_mutex_unlock(&s_ks_lock);
         return;
     }
@@ -220,6 +244,7 @@ static void s_enc_key_free(dap_enc_ks_key_t **ptr)
     if (*ptr){
         if((*ptr)->key)
             dap_enc_key_delete((*ptr)->key);
+        DAP_DELETE((*ptr)->acl_list);
         DAP_DELETE(*ptr);
     }
 }

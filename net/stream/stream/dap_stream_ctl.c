@@ -169,6 +169,8 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
                 *return_code = Http_Status_BadRequest;
                 return;
             }
+            dap_enc_ks_put(l_ks_key);   // used for the existence check only
+            l_ks_key = NULL;
         }
         if(l_new_session){
             l_stream_session = dap_stream_session_pure_new();
@@ -185,8 +187,15 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
                     *return_code = Http_Status_BadRequest;
                     return;
                 }
-                l_stream_session->acl = l_ks_key->acl_list;
+                // The session frees its acl array on delete, so it must own a
+                // copy: the keystore record can be evicted independently.
+                if (l_ks_key->acl_list && l_ks_key->acl_len) {
+                    l_stream_session->acl = DAP_DUP_SIZE(l_ks_key->acl_list, l_ks_key->acl_len);
+                    if (l_stream_session->acl)
+                        memcpy(l_stream_session->acl, l_ks_key->acl_list, l_ks_key->acl_len);
+                }
                 l_stream_session->node = l_ks_key->node_addr;
+                dap_enc_ks_put(l_ks_key);
             }
             if (l_is_legacy)
                 enc_http_reply_f(l_dg, "%u %s", l_stream_session->id, l_key_str);

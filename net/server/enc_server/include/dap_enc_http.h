@@ -63,7 +63,7 @@ typedef struct enc_http_delegate{
     struct dap_http_client *http;
 } enc_http_delegate_t;
 
-typedef uint8_t *(* dap_enc_acl_callback_t) (dap_chain_hash_fast_t *);   // Callback for access list for private chain networks
+typedef uint8_t *(* dap_enc_acl_callback_t) (dap_chain_hash_fast_t *, size_t *a_len_out);   // Callback for access list; returns array and its length
 
 int enc_http_init(void);
 void enc_http_deinit(void);

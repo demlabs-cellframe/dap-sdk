@@ -1012,17 +1012,33 @@ static void s_enc_init_response(dap_client_t *a_client, void *a_data, size_t a_d
             break;
         }
         // gen alice shared key
-        if (!l_client_pvt->session_key_open->gen_alice_shared_key(
+        size_t l_shared_size = l_client_pvt->session_key_open->gen_alice_shared_key(
                 l_client_pvt->session_key_open, l_client_pvt->session_key_open->priv_key_data,
-                l_bob_message_size, (unsigned char*) l_bob_message)) {
+                l_bob_message_size, (unsigned char*) l_bob_message);
+        if (!l_shared_size || !l_client_pvt->session_key_open->shared_key) {
             log_it(L_WARNING, "ENC: Can't generate private key from bob message");
+            l_client_pvt->last_error = ERROR_ENC_WRONG_KEY;
+            break;
+        }
+        // Protocol 27+ derives from the agreed KEX secret. Older peers (they read
+        // priv_key_data) keep the historical input so a mixed fleet still links;
+        // the choice is bound to the negotiated version, never to an error.
+        uint32_t l_kdf_proto = dap_min(l_client_pvt->remote_protocol_version,
+                                       l_client_pvt->uplink_protocol_version);
+        const void *l_kdf_in = l_kdf_proto >= 27
+                ? (const void *)l_client_pvt->session_key_open->shared_key
+                : (const void *)l_client_pvt->session_key_open->priv_key_data;
+        size_t l_kdf_size = l_kdf_proto >= 27
+                ? l_client_pvt->session_key_open->shared_key_size
+                : l_client_pvt->session_key_open->priv_key_data_size;
+        if (!l_kdf_in || !l_kdf_size) {
             l_client_pvt->last_error = ERROR_ENC_WRONG_KEY;
             break;
         }
         // generate session key
         l_client_pvt->session_key = dap_enc_key_new_generate(l_client_pvt->session_key_type,
-                l_client_pvt->session_key_open->priv_key_data, // shared key
-                l_client_pvt->session_key_open->priv_key_data_size,
+                l_kdf_in, // agreed KEX secret for protocol 27+
+                l_kdf_size,
                 l_client_pvt->session_key_id, l_decoded_len, l_client_pvt->session_key_block_size);
 
         if (l_client_pvt->stage != STAGE_ENC_INIT) { // We are in wrong stage

@@ -397,6 +397,8 @@ void dap_json_rpc_http_proc(dap_http_simple_t *a_http_simple, void *a_arg)
                 *return_code = Http_Status_BadRequest;
                 return;
             }
+            dap_enc_ks_put(l_ks_key);   // existence check only
+            l_ks_key = NULL;
         }
         char * l_res_str = dap_json_rpc_request_handler(l_dg->request, l_dg->request_size);
         if (l_res_str) {

@@ -185,6 +185,11 @@ void enc_http_proc(struct dap_http_simple *cl_st, void * arg)
                 DAP_DELETE(alice_msg);
                 return;
             }
+            // The ACL callback is asked about THIS signer. It used to receive a
+            // zero-initialised hash, so an accept-list match could never happen
+            // and a zero hash could be compared against configured lists.
+            if (dap_hash_fast_is_blank(&l_sign_hash))
+                dap_sign_get_pkey_hash(l_sign, &l_sign_hash);
             l_bias += dap_sign_get_size(l_sign);
             dap_stream_node_addr_t l_client_pkey_node_addr = dap_stream_node_addr_from_sign(l_sign);
             if (dap_http_ban_list_client_check(dap_stream_node_addr_to_str_static(l_client_pkey_node_addr), NULL, NULL)) {
@@ -221,7 +226,9 @@ void enc_http_proc(struct dap_http_simple *cl_st, void * arg)
             return;
         }
         if (s_acl_callback) {
-            l_enc_key_ks->acl_list = s_acl_callback(&l_sign_hash);
+            size_t l_acl_len = 0;
+            l_enc_key_ks->acl_list = s_acl_callback(&l_sign_hash, &l_acl_len);
+            l_enc_key_ks->acl_len = l_acl_len > UINT16_MAX ? UINT16_MAX : (uint16_t)l_acl_len;
         } else {
             log_it(L_DEBUG, "Callback for ACL is not set, pass anauthorized");
         }
@@ -232,9 +239,27 @@ void enc_http_proc(struct dap_http_simple *cl_st, void * arg)
                                                         l_pkey_exchange_key->pub_key_data_size,
                                                         encrypt_msg, DAP_ENC_DATA_TYPE_B64);
 
+        // Protocol 27+ uses the agreed secret; an older client cannot read it and
+        // expects the historical priv_key_data input, so the choice follows the
+        // version the client declared in the query.
+        const void *l_kdf_in = l_protocol_version >= 27
+                ? (const void *)l_pkey_exchange_key->shared_key
+                : (const void *)l_pkey_exchange_key->priv_key_data;
+        size_t l_kdf_size = l_protocol_version >= 27
+                ? l_pkey_exchange_key->shared_key_size
+                : l_pkey_exchange_key->priv_key_data_size;
+        if (!l_kdf_in || !l_kdf_size) {
+            log_it(L_WARNING, "KEX produced no usable shared secret (type %d)", (int)l_pkey_exchange_type);
+            DAP_DELETE(alice_msg);
+            dap_enc_key_delete(l_pkey_exchange_key);
+            dap_enc_ks_delete(l_enc_key_ks->id);
+            DAP_DELETE(encrypt_msg);
+            *return_code = Http_Status_InternalServerError;
+            return;
+        }
         l_enc_key_ks->key = dap_enc_key_new_generate(l_enc_block_type,
-                                               l_pkey_exchange_key->priv_key_data, // shared key
-                                               l_pkey_exchange_key->priv_key_data_size,
+                                               l_kdf_in, // agreed KEX secret for protocol 27+
+                                               l_kdf_size,
                                                l_enc_key_ks->id, DAP_ENC_KS_KEY_ID_SIZE, l_block_key_size);
         
         dap_enc_ks_save_in_storage(l_enc_key_ks);
