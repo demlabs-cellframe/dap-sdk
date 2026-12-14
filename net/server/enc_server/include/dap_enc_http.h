@@ -28,6 +28,7 @@ struct dap_http_server;
 struct dap_http_client;
 struct dap_http_simple;
 struct enc_key;
+struct dap_enc_ks_key;
 
 #define ENC_HTTP_MAX_RSA_ENC_SEQ 128000
 
@@ -59,6 +60,7 @@ typedef struct enc_http_delegate{
     size_t response_size_max;
 
     struct dap_enc_key * key;
+    struct dap_enc_ks_key * ks_key;   // borrowed keystore record holding one reference
 
     struct dap_http_client *http;
 } enc_http_delegate_t;

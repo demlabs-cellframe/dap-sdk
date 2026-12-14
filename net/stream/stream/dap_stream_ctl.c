@@ -118,7 +118,7 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
 
     if(l_dg){
         size_t l_channels_str_size = sizeof(l_stream_session->active_channels);
-        char l_channels_str[sizeof(l_stream_session->active_channels)];
+        char l_channels_str[sizeof(l_stream_session->active_channels)] = {0};
         dap_enc_key_type_t l_enc_type = s_socket_forward_key.type;
         size_t l_enc_key_size = 32;
         int l_enc_headers = 0;
@@ -133,6 +133,7 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
                 //log_it(L_DEBUG, "tok = %s value =%s",l_subtok_name,l_subtok_value);
                 if (strcmp(l_subtok_name,"channels")==0 ){
                     strncpy(l_channels_str,l_subtok_value,sizeof (l_channels_str)-1);
+                    l_channels_str[sizeof(l_channels_str)-1] = '\0';
                     //log_it(L_DEBUG,"Param: channels=%s",l_channels_str);
                 }else if(strcmp(l_subtok_name,"enc_type")==0){
                     l_enc_type = atoi(l_subtok_value);
@@ -167,6 +168,7 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
             if (!l_ks_key) {
                 log_it(L_WARNING, "Key with ID %s not found", l_hdr_key_id->value);
                 *return_code = Http_Status_BadRequest;
+                enc_http_delegate_delete(l_dg);
                 return;
             }
             dap_enc_ks_put(l_ks_key);   // used for the existence check only
@@ -174,6 +176,11 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
         }
         if(l_new_session){
             l_stream_session = dap_stream_session_pure_new();
+            if (!l_stream_session) {
+                *return_code = Http_Status_InternalServerError;
+                enc_http_delegate_delete(l_dg);
+                return;
+            }
             strncpy(l_stream_session->active_channels, l_channels_str, l_channels_str_size);
             char *l_key_str = DAP_NEW_Z_SIZE(char, KEX_KEY_STR_SIZE + 1);
             dap_random_string_fill(l_key_str, KEX_KEY_STR_SIZE);
@@ -185,6 +192,9 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
                 if (!l_ks_key) {
                     log_it(L_WARNING, "Key with ID %s not found", l_hdr_key_id->value);
                     *return_code = Http_Status_BadRequest;
+                    dap_stream_session_close_mt(l_stream_session->id);
+                    DAP_DELETE(l_key_str);
+                    enc_http_delegate_delete(l_dg);
                     return;
                 }
                 // The session frees its acl array on delete, so it must own a
@@ -210,11 +220,13 @@ void s_stream_ctl_proc(struct dap_http_simple *a_http_simple, void *a_arg)
         }else{
             log_it(L_ERROR,"Wrong request: \"%s\"",l_dg->in_query);
             *return_code = Http_Status_BadRequest;
+            enc_http_delegate_delete(l_dg);
             return;
         }
 
         enc_http_reply_encode(a_http_simple,l_dg);
-        dap_enc_ks_delete(l_hdr_key_id->value);
+        if (l_hdr_key_id)
+            dap_enc_ks_delete(l_hdr_key_id->value);
         enc_http_delegate_delete(l_dg);
     }else{
         log_it(L_ERROR,"No encryption layer was initialized well");

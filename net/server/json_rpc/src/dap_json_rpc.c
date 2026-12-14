@@ -395,6 +395,7 @@ void dap_json_rpc_http_proc(dap_http_simple_t *a_http_simple, void *a_arg)
             if (!l_ks_key) {
                 log_it(L_WARNING, "Key with ID %s not found", l_hdr_key_id->value);
                 *return_code = Http_Status_BadRequest;
+                enc_http_delegate_delete(l_dg);
                 return;
             }
             dap_enc_ks_put(l_ks_key);   // existence check only

@@ -52,12 +52,17 @@ void dap_enc_ks_deinit();
 // Returns a borrowed record with one reference held; release with dap_enc_ks_put().
 dap_enc_ks_key_t * dap_enc_ks_find(const char * v_id);
 void dap_enc_ks_put(dap_enc_ks_key_t *a_key);
-dap_enc_key_t * dap_enc_ks_find_http(struct dap_http_client * http);
+// Returns the key of the keystore record named by the request's KeyID header with
+// one reference held; the record is stored in *a_ks_key_out and must be released
+// with dap_enc_ks_put() when the borrower is done (enc_http_delegate_delete does it).
+dap_enc_key_t * dap_enc_ks_find_http(struct dap_http_client * http, dap_enc_ks_key_t **a_ks_key_out);
 
 dap_enc_ks_key_t * dap_enc_ks_new();
 dap_enc_ks_key_t * dap_enc_ks_add(struct dap_enc_key * key);
 
 bool dap_enc_ks_save_in_storage(dap_enc_ks_key_t* key);
 void dap_enc_ks_delete(const char *id);
+// Free a record created with dap_enc_ks_new() that was not saved in storage.
+void dap_enc_ks_free_unsaved(dap_enc_ks_key_t *a_key);
 
 #endif
