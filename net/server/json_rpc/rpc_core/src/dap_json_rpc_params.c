@@ -1,6 +1,7 @@
 #include "dap_json_rpc_params.h"
 #include "dap_string.h"
 #include "json_util.h"
+#include <ctype.h>
 
 #define LOG_TAG "dap_json_rpc_params"
 
@@ -138,6 +139,30 @@ dap_json_rpc_params_t * dap_json_rpc_params_create_from_array_list(json_object *
     return params;
 }
 
+// A subcommand arrives as a string ("reward collect") or as an array
+// (["reward","collect"]). Only the array or an explicit ';' used to work: a
+// client sending the natural space-separated form produced one argv token
+// "reward collect" and the node rejected it, which made reward and fee
+// collection impossible over the JSON-RPC API. Split subcommand strings on
+// whitespace as well as on ';'.
+static void s_subcmd_append_tokens(dap_string_t *a_out, const char *a_str)
+{
+    if (!a_str)
+        return;
+    const char *p = a_str;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';'))
+            ++p;
+        const char *l_start = p;
+        while (*p && !isspace((unsigned char)*p) && *p != ';')
+            ++p;
+        if (p > l_start) {
+            dap_string_append_len(a_out, l_start, (ssize_t)(p - l_start));
+            dap_string_append_c(a_out, ';');
+        }
+    }
+}
+
 dap_json_rpc_params_t * dap_json_rpc_params_create_from_subcmd_and_args(json_object *a_subcmd, json_object *a_args, const char* a_method)
 {
     if (a_method == NULL )
@@ -162,10 +187,10 @@ dap_json_rpc_params_t * dap_json_rpc_params_create_from_subcmd_and_args(json_obj
                     return NULL;
                 }
 
-                dap_string_append_printf(l_str_tmp, "%s;", json_object_get_string(jobj));
+                s_subcmd_append_tokens(l_str_tmp, json_object_get_string(jobj));
             }
         } else if (l_subcmd_type == json_type_string) { 
-            dap_string_append_printf(l_str_tmp, "%s;", json_object_get_string( a_subcmd));
+            s_subcmd_append_tokens(l_str_tmp, json_object_get_string(a_subcmd));
         } else {
             return log_it(L_CRITICAL, "Subcomand must be array or string type."), dap_string_free(l_str_tmp, true),  NULL;
         }
