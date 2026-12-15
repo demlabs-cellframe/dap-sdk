@@ -51,6 +51,7 @@
 #include "dap_json_rpc_params.h"
 #include "dap_events.h"
 #include "dap_cli_http_docs.h"
+#include "dap_enc_base64.h"
 
 #define LOG_TAG "dap_cli_server"
 
@@ -381,6 +382,93 @@ static bool s_cmd_is_heavy_method(const char *a_method) {
     return l_cmd && (l_cmd->flags & DAP_CLI_CMD_FLAG_HEAVY);
 }
 
+// A CLI command line inside a JSON-RPC request. The legacy form puts the whole
+// line ("block;reward;collect;...") in params[0]; positional params arrays
+// ("reward","collect",...) are accepted too, and the method name is prepended
+// when the line does not already start with it.
+static char *s_cli_params_command_line(dap_json_rpc_params_t *a_params, const char *a_method)
+{
+    uint32_t l_len = dap_json_rpc_params_length(a_params);
+    char *l_line = NULL;
+    if (!l_len) {
+        l_line = a_method ? dap_strdup(a_method) : NULL;
+        return l_line;
+    }
+    dap_string_t *l_s = dap_string_new("");
+    if (!l_s)
+        return NULL;
+    for (uint32_t i = 0; i < l_len; ++i) {
+        const char *l_str = NULL;
+        char l_buf[64] = {0};
+        switch (dap_json_rpc_params_get_type_param(a_params, i)) {
+        case TYPE_PARAM_STRING:
+            l_str = (const char *)dap_json_rpc_params_get(a_params, i);
+            break;
+        case TYPE_PARAM_INTEGER: {
+            int64_t l_v = *(int64_t *)dap_json_rpc_params_get(a_params, i);
+            snprintf(l_buf, sizeof(l_buf), "%lld", (long long)l_v);
+            l_str = l_buf;
+        } break;
+        case TYPE_PARAM_DOUBLE: {
+            double l_v = *(double *)dap_json_rpc_params_get(a_params, i);
+            snprintf(l_buf, sizeof(l_buf), "%.17g", l_v);
+            l_str = l_buf;
+        } break;
+        case TYPE_PARAM_BOOLEAN: {
+            bool l_v = *(bool *)dap_json_rpc_params_get(a_params, i);
+            l_str = l_v ? "true" : "false";
+        } break;
+        default:
+            l_str = "";
+            break;
+        }
+        if (i)
+            dap_string_append_c(l_s, ';');
+        dap_string_append(l_s, l_str ? l_str : "");
+    }
+    if (a_method && *a_method && dap_strcmp(l_s->str, a_method)) {
+        size_t l_mlen = strlen(a_method);
+        bool l_prefixed = !strncmp(l_s->str, a_method, l_mlen) && l_s->str[l_mlen] == ';';
+        if (!l_prefixed) {
+            dap_string_t *l_new = dap_string_new(a_method);
+            if (!l_new) {
+                dap_string_free(l_s, true);
+                return NULL;
+            }
+            dap_string_append_c(l_new, ';');
+            dap_string_append(l_new, l_s->str);
+            dap_string_free(l_s, true);
+            l_s = l_new;
+        }
+    }
+    l_line = dap_string_free(l_s, false);
+    return l_line;
+}
+
+// Decode CLI arguments that the transport encoded because they contain a
+// separator or a line break (see dap_app_cli_form_command and
+// s_arg_value_append in dap_json_rpc_params.c).
+static void s_cli_argv_decode_b64(char **a_argv, int a_argc)
+{
+    const size_t l_pref_len = strlen(DAP_CLI_PARAM_B64_PREFIX);
+    for (int i = 0; i < a_argc; ++i) {
+        if (!a_argv[i] || strncmp(a_argv[i], DAP_CLI_PARAM_B64_PREFIX, l_pref_len))
+            continue;
+        const char *l_enc = a_argv[i] + l_pref_len;
+        size_t l_enc_len = strlen(l_enc);
+        size_t l_out_max = DAP_ENC_BASE64_DECODE_SIZE(l_enc_len) + 1;
+        char *l_dec = DAP_NEW_Z_SIZE(char, l_out_max);
+        if (!l_dec) {
+            log_it(L_CRITICAL, "%s", c_error_memory_alloc);
+            continue;
+        }
+        size_t l_dec_len = dap_enc_base64_decode(l_enc, l_enc_len, l_dec, DAP_ENC_DATA_TYPE_B64);
+        l_dec[l_dec_len] = '\0';
+        DAP_DELETE(a_argv[i]);
+        a_argv[i] = l_dec;
+    }
+}
+
 // Same, for a request whose body is at hand: a command with a per-subcommand
 // classifier gets it applied to the request's own command line, so "wallet
 // outputs" lands in the heavy class while "wallet info" stays regular. The
@@ -402,18 +490,22 @@ static bool s_cmd_is_heavy_request(const char *a_method, json_object *a_jobj) {
     dap_json_rpc_params_t *l_rpc_params = l_params
             ? dap_json_rpc_params_create_from_array_list(l_params)
             : dap_json_rpc_params_create_from_subcmd_and_args(l_subcmd, l_args, a_method);
-    const char *l_cmd_str = l_rpc_params ? dap_json_rpc_params_get(l_rpc_params, 0) : NULL;
     // An unparsable command line cannot be classified: keep the static flag
     // (the executor will reject the request anyway).
     bool l_heavy = l_cmd->flags & DAP_CLI_CMD_FLAG_HEAVY;
-    if (l_cmd_str) {
-        char **l_argv = dap_strsplit(l_cmd_str, ";", -1);
-        if (l_argv) {
-            int l_argc = 0;
-            while (l_argv[l_argc])
-                ++l_argc;
-            l_heavy = l_cmd->heavy_check(l_argc, l_argv);
-            dap_strfreev(l_argv);
+    if (l_rpc_params) {
+        char *l_cmd_line = s_cli_params_command_line(l_rpc_params, a_method);
+        if (l_cmd_line) {
+            char **l_argv = dap_strsplit(l_cmd_line, ";", -1);
+            if (l_argv) {
+                int l_argc = 0;
+                while (l_argv[l_argc])
+                    ++l_argc;
+                s_cli_argv_decode_b64(l_argv, l_argc);
+                l_heavy = l_cmd->heavy_check(l_argc, l_argv);
+                dap_strfreev(l_argv);
+            }
+            DAP_DELETE(l_cmd_line);
         }
     }
     dap_json_rpc_params_remove_all(l_rpc_params);
@@ -1727,9 +1819,8 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
     }
     dap_json_rpc_params_t *params = request->params;
 
-    char *str_cmd = dap_json_rpc_params_get(params, 0);
-    if (!str_cmd)
-        str_cmd = cmd_name;
+    char *l_cmd_line = s_cli_params_command_line(params, cmd_name);
+    const char *str_cmd = l_cmd_line ? l_cmd_line : cmd_name;
     int res = -1;
     char *str_reply = NULL;
     json_object* l_json_arr_reply = json_object_new_array();
@@ -1766,8 +1857,10 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
         char **l_argv = dap_strsplit(str_cmd, ";", -1);
         int l_argc = 0;
         // Count argc
-        while (l_argv[l_argc] != NULL)
+        while (l_argv && l_argv[l_argc] != NULL)
             l_argc++;
+        if (l_argv)
+            s_cli_argv_decode_b64(l_argv, l_argc);
         // Support alias
         if (l_finded_by_alias) {
             cmd_name = l_ncmd;
@@ -1804,6 +1897,8 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
         l_verbose = dap_cli_server_cmd_find_option_val(l_argv, 1, l_argc, "-verbose", NULL);
         dap_strfreev(l_argv);
     }
+    DAP_DELETE(l_cmd_line);
+    l_cmd_line = NULL;
     char *reply_body = NULL;
     // -verbose
     if(l_verbose) {

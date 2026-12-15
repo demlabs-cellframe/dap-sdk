@@ -566,6 +566,10 @@ ssize_t dap_writev(dap_file_handle_t a_hf, const char* a_filename, iovec_t const
  * 25: Added node sign
  * 26: Change MSRLN to KYBER512
 */
+// Prefix for CLI/RPC arguments whose value contains a command-line
+// separator (semicolon) or a line break: base64 payload after this marker.
+#define DAP_CLI_PARAM_B64_PREFIX      "~dapb64:"
+
 #define DAP_PROTOCOL_VERSION          27
 #define DAP_PROTOCOL_VERSION_DEFAULT  24 // used if version is not explicitly specified
 

@@ -202,7 +202,8 @@ char *dap_app_cli_form_command(dap_app_cli_cmd_state_t *a_cmd) {
                 dap_string_append(l_cmd_data, ";");
                 if(s_dap_app_cli_cmd_contains_forbidden_symbol(a_cmd->cmd_param[i])){
                     char * l_cmd_param_base64 = dap_enc_strdup_to_base64(a_cmd->cmd_param[i]);
-                    dap_string_append(l_cmd_data, l_cmd_param_base64);
+                    dap_string_append(l_cmd_data, DAP_CLI_PARAM_B64_PREFIX);
+                    dap_string_append(l_cmd_data, l_cmd_param_base64 ? l_cmd_param_base64 : "");
                     DAP_DELETE(l_cmd_param_base64);
                 }else{
                     dap_string_append(l_cmd_data, a_cmd->cmd_param[i]);

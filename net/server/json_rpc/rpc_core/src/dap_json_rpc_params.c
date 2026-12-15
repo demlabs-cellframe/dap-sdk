@@ -1,6 +1,8 @@
 #include "dap_json_rpc_params.h"
 #include "dap_string.h"
 #include "json_util.h"
+#include "dap_common.h"
+#include "dap_enc_base64.h"
 #include <ctype.h>
 
 #define LOG_TAG "dap_json_rpc_params"
@@ -163,6 +165,24 @@ static void s_subcmd_append_tokens(dap_string_t *a_out, const char *a_str)
     }
 }
 
+// Encode an argument value that contains a command-line separator or a line
+// break, so the semicolon-separated command line the CLI executor builds stays
+// unambiguous. The server decodes arguments carrying DAP_CLI_PARAM_B64_PREFIX
+// before dispatching them to the command.
+static void s_arg_value_append(dap_string_t *a_out, const char *a_value)
+{
+    if (!a_value)
+        return;
+    if (strpbrk(a_value, ";\r\n")) {
+        char *l_b64 = dap_enc_strdup_to_base64(a_value);
+        dap_string_append(a_out, DAP_CLI_PARAM_B64_PREFIX);
+        dap_string_append(a_out, l_b64 ? l_b64 : "");
+        DAP_DELETE(l_b64);
+    } else {
+        dap_string_append(a_out, a_value);
+    }
+}
+
 dap_json_rpc_params_t * dap_json_rpc_params_create_from_subcmd_and_args(json_object *a_subcmd, json_object *a_args, const char* a_method)
 {
     if (a_method == NULL )
@@ -204,37 +224,59 @@ dap_json_rpc_params_t * dap_json_rpc_params_create_from_subcmd_and_args(json_obj
             return NULL;
         }
         json_object_object_foreach(a_args, key, val){
-            const char *l_key_str = NULL;
-            const char *l_val_str = NULL;
+            const char *l_key_str = (key && key[0] == '-') ? key + 1 : key;
+            if (!l_key_str || !*l_key_str) {
+                log_it(L_ERROR, "Bad argument key");
+                dap_string_free(l_str_tmp, true);
+                return NULL;
+            }
             enum json_type l_arg_type = json_object_get_type(val);
-            if(l_arg_type == json_type_string || 
-                l_arg_type == json_type_null || l_arg_type == json_type_object) {
-                l_key_str = key;
-                l_val_str = json_object_get_string(val);
-            } else if(l_arg_type == json_type_array){
+            if (l_arg_type == json_type_array) {
                 int length = json_object_array_length(val);
-                dap_string_append_printf(l_str_tmp, "-%s;", key);
-
-                for (int i = 0; i < length; i++){
+                dap_string_t *l_val = dap_string_new("");
+                if (!l_val) {
+                    dap_string_free(l_str_tmp, true);
+                    return NULL;
+                }
+                for (int i = 0; i < length; i++) {
                     json_object *jobj = json_object_array_get_idx(val, i);
-                    json_type jobj_type = json_object_get_type(jobj);
-
-                    if (jobj_type != json_type_string){
-                        log_it(L_ERROR, "Bad subcommand type");
+                    if (!jobj) {
+                        dap_string_free(l_val, true);
                         dap_string_free(l_str_tmp, true);
                         return NULL;
                     }
-
-                    dap_string_append_printf(l_str_tmp, "%s%s", json_object_get_string(jobj), i == length - 1 ? ";" : ",");
+                    if (i)
+                        dap_string_append_c(l_val, ',');
+                    if (json_object_get_type(jobj) == json_type_string)
+                        dap_string_append(l_val, json_object_get_string(jobj));
+                    else if (json_object_get_type(jobj) == json_type_null)
+                        continue;
+                    else
+                        dap_string_append(l_val, json_object_get_string(jobj));
                 }
+                dap_string_append_printf(l_str_tmp, "-%s;", l_key_str);
+                s_arg_value_append(l_str_tmp, l_val->str);
+                dap_string_append_c(l_str_tmp, ';');
+                dap_string_free(l_val, true);
                 continue;
             }
-
-            if(l_key_str){
-                dap_string_append_printf(l_str_tmp, "-%s;%s;", l_key_str, l_val_str ? l_val_str : "");
+            const char *l_val_str = NULL;
+            if (l_arg_type == json_type_boolean) {
+                if (!json_object_get_boolean(val))
+                    continue;   // false: flag not present
+                l_val_str = ""; // true: bare flag, same as the documented empty string
+            } else if (l_arg_type == json_type_null) {
+                l_val_str = "";
             } else {
-                return log_it(L_CRITICAL, "Bad argument!"), dap_string_free(l_str_tmp, true),  NULL;
+                // json-c renders numbers and objects too, so a client sending
+                // "fee": 200000000000000000 as a JSON number is not rejected.
+                l_val_str = json_object_get_string(val);
+                if (!l_val_str)
+                    l_val_str = "";
             }
+            dap_string_append_printf(l_str_tmp, "-%s;", l_key_str);
+            s_arg_value_append(l_str_tmp, l_val_str);
+            dap_string_append_c(l_str_tmp, ';');
         }
     }
 
