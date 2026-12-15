@@ -187,6 +187,15 @@ static bool s_cli_live_client_check(dap_events_socket_uuid_t a_uuid) {
 // calls).
 static _Thread_local dap_events_socket_uuid_t s_cli_cmd_current_client_uuid = 0;
 
+// Whether the command currently executing on this thread came from a local/trusted operator
+// context. Default true for direct in-process calls (tests, app-cli, signed /exec_cmd); the CLI
+// port sets it from the caller classification and the plain RPC service from its own check.
+static _Thread_local bool s_cli_cmd_caller_local = true;
+
+bool dap_cli_server_cmd_caller_is_local(void) {
+    return s_cli_cmd_caller_local;
+}
+
 bool dap_cli_server_client_is_alive(void) {
     return s_cli_cmd_current_client_uuid
         ? s_cli_live_client_check(s_cli_cmd_current_client_uuid)
@@ -229,6 +238,10 @@ typedef struct cli_cmd_arg {
     time_t time_start;
     bool restricted;
     bool is_heavy;
+    // True only for a local/trusted caller (direct loopback/unix CLI, not a local reverse proxy
+    // forwarding an external client). Commands use dap_cli_server_cmd_caller_is_local() to keep
+    // administrative defaults local-only.
+    bool local_caller;
     // Local callers (loopback, unix socket) never take an inflight slot: the pool
     // exists to keep an external flood from starving the node, and the operator's
     // own CLI must not queue behind it. The flag keeps acquire/release balanced.
@@ -345,7 +358,7 @@ static char *s_cli_reply_stream_take(void)
     s_cli_reply_stream_elems = 0;
     return l_ret ? l_ret : dap_strdup("[]");
 }
-static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted);
+static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted, bool a_local_caller);
 static void s_cli_cmd_process(cli_cmd_arg_t *a_arg);
 
 // allowed_cmd membership. The list is read once at init (it is static while
@@ -538,16 +551,26 @@ static bool s_cli_request_header_value(const char *a_buf, size_t a_size, const c
         const char *l_line_end = strstr(p, "\r\n");
         if (!l_line_end)
             break;
+        if (l_line_end == p)   // end of headers: never look into the body
+            break;
         if (!strncasecmp(p, a_name, l_name_len) && p[l_name_len] == ':') {
             const char *l_v = p + l_name_len + 1;
             while (l_v < l_line_end && *l_v == ' ')
                 ++l_v;
             size_t l_n = (size_t)(l_line_end - l_v);
-            if (l_n >= a_out_size)
-                l_n = a_out_size - 1;
+            // An empty or oversized value must fail closed for access control: never let a
+            // truncated header look like a valid loopback-only chain. Hand back an unparseable
+            // sentinel instead of a partial copy.
+            if (!l_n || l_n >= a_out_size) {
+                size_t l_m = a_out_size > 1 ? (sizeof("invalid") - 1 < a_out_size - 1
+                        ? sizeof("invalid") - 1 : a_out_size - 1) : 0;
+                memcpy(a_out, "invalid", l_m);
+                a_out[l_m] = '\0';
+                return true;
+            }
             memcpy(a_out, l_v, l_n);
             a_out[l_n] = '\0';
-            return l_n > 0;
+            return true;
         }
         p = l_line_end + 2;
     }
@@ -862,6 +885,76 @@ bool dap_cli_server_addr_is_loopback(const struct sockaddr_storage *a_addr)
     return false;
 }
 
+// A comma-separated proxy header (X-Forwarded-For) or a single address (X-Real-IP) is accepted
+// as local only when it has at least one address and every address is loopback. Requiring every
+// entry (rather than the leftmost one) closes spoofing through an appending proxy such as
+// nginx's $proxy_add_x_forwarded_for, where a client-supplied prefix sits to the left of the
+// real peer address. Invalid/empty values fail closed as remote.
+static bool s_cli_header_addr_list_is_loopback(const char *a_value)
+{
+    if (!a_value)
+        return false;
+    const char *l_p = a_value;
+    bool l_any = false;
+    for (;;) {
+        while (*l_p == ' ' || *l_p == '\t' || *l_p == '\r' || *l_p == '\n')
+            ++l_p;
+        const char *l_end = l_p;
+        while (*l_end && *l_end != ',')
+            ++l_end;
+        const char *l_trim = l_end;
+        while (l_trim > l_p && (l_trim[-1] == ' ' || l_trim[-1] == '\t' || l_trim[-1] == '\r' || l_trim[-1] == '\n'))
+            --l_trim;
+        size_t l_len = (size_t)(l_trim - l_p);
+        if (!l_len || l_len >= 64)
+            return false;
+        char l_buf[64];
+        memcpy(l_buf, l_p, l_len);
+        l_buf[l_len] = '\0';
+        struct sockaddr_storage l_addr = { 0 };
+        bool l_ok = false;
+        if (inet_pton(AF_INET, l_buf, &((struct sockaddr_in *)&l_addr)->sin_addr) == 1) {
+            l_addr.ss_family = AF_INET;
+            l_ok = dap_cli_server_addr_is_loopback(&l_addr);
+        }
+#ifdef AF_INET6
+        else if (inet_pton(AF_INET6, l_buf, &((struct sockaddr_in6 *)&l_addr)->sin6_addr) == 1) {
+            l_addr.ss_family = AF_INET6;
+            l_ok = dap_cli_server_addr_is_loopback(&l_addr);
+            if (!l_ok) {
+                // Some dual-stack proxies report IPv4 loopback as ::ffff:127.0.0.1.
+                const uint8_t *l_b = ((struct sockaddr_in6 *)&l_addr)->sin6_addr.s6_addr;
+                static const uint8_t c_v4mapped[12] = { 0,0,0,0,0,0,0,0,0,0,0xff,0xff };
+                if (memcmp(l_b, c_v4mapped, sizeof(c_v4mapped)) == 0) {
+                    struct in_addr l_v4;
+                    memcpy(&l_v4.s_addr, l_b + 12, sizeof(l_v4.s_addr));
+                    l_ok = (l_v4.s_addr == htonl(INADDR_LOOPBACK));
+                }
+            }
+        }
+#endif
+        if (!l_ok)
+            return false;
+        l_any = true;
+        if (*l_end == '\0')
+            break;
+        l_p = l_end + 1;
+    }
+    return l_any;
+}
+
+bool dap_cli_server_request_is_local(const struct sockaddr_storage *a_peer,
+                                     const char *a_xff, const char *a_x_real_ip)
+{
+    if (!dap_cli_server_addr_is_loopback(a_peer))
+        return false;
+    if (a_xff && !s_cli_header_addr_list_is_loopback(a_xff))
+        return false;
+    if (a_x_real_ip && !s_cli_header_addr_list_is_loopback(a_x_real_ip))
+        return false;
+    return true;
+}
+
 #ifdef DAP_OS_UNIX
 // A unix-socket peer is trusted only when its effective UID matches the node's own.
 // Previously every AF_UNIX peer skipped the restricted-command logic entirely, so any
@@ -1004,6 +1097,21 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         // Family-aware loopback check (dap_cli_server_addr_is_loopback): the old blind cast to
         // sockaddr_in treated an IPv6 ::1 caller as non-loopback (restricted + unrate-limited).
         bool l_is_loopback = dap_cli_server_addr_is_loopback(&a_es->addr_storage);
+        // A local reverse proxy (nginx on 127.0.0.1) connects from loopback too. Forwarded
+        // client headers distinguish its external clients from real local tooling; without
+        // this, every request through the public proxy bypassed allowed_cmd and admin gates.
+        char l_xff[256] = { 0 }, l_x_real_ip[256] = { 0 };
+        s_cli_request_header_value((const char *)a_es->buf_in, a_es->buf_in_size,
+                                   "X-Forwarded-For", l_xff, sizeof(l_xff));
+        s_cli_request_header_value((const char *)a_es->buf_in, a_es->buf_in_size,
+                                   "X-Real-IP", l_x_real_ip, sizeof(l_x_real_ip));
+        bool l_is_local = dap_cli_server_request_is_local(&a_es->addr_storage,
+                                                         l_xff[0] ? l_xff : NULL,
+                                                         l_x_real_ip[0] ? l_x_real_ip : NULL);
+#ifdef DAP_OS_UNIX
+        if (s_cli_unix_peer_is_trusted(a_es))
+            l_is_local = true;
+#endif
 
         // Rate-limit by source /16 before any parsing: the check is O(1) and
         // needs no request body, so a flooding source pays a hash lookup
@@ -1047,11 +1155,8 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         if (l_jobj && !l_method)
             log_it(L_ERROR, "Invalid command request, dump it");
 
-        l_arg->restricted = !l_is_loopback
-#ifdef DAP_OS_UNIX
-            && !s_cli_unix_peer_is_trusted(a_es)
-#endif
-            && !s_allowed_cmd_check_method(l_method);
+        l_arg->restricted = !l_is_local && !s_allowed_cmd_check_method(l_method);
+        l_arg->local_caller = l_is_local;
 
         l_arg->buf = NULL;   /* body bytes live in a_es->buf_in; the executor gets the parsed tree */
         l_arg->jobj = l_jobj;
@@ -1064,8 +1169,7 @@ DAP_STATIC_INLINE void s_cli_cmd_schedule(dap_events_socket_t *a_es, void *a_arg
         // it neither takes an inflight slot nor gets "busy" while external requests
         // occupy the pool. This is what made the node's own CLI answer 429 during
         // public RPC load.
-        l_arg->no_backpressure = l_is_loopback
-                || (a_es->addr_storage.ss_family != AF_INET && a_es->addr_storage.ss_family != AF_INET6);
+        l_arg->no_backpressure = l_is_local;
         if (!l_arg->no_backpressure && !s_backpressure_acquire_class(l_arg->is_heavy)) {
             // Same deferred-close behavior as the rate-limit response above:
             // write_finished_callback closes the socket after the 429 is sent.
@@ -1737,7 +1841,7 @@ static void s_cli_cmd_process(cli_cmd_arg_t *l_arg) {
     // without threading a uuid parameter through every call in between.
     s_cli_cmd_current_client_uuid = l_arg->es_uid;
     s_cli_reply_unavailable_retry_after = 0;
-    char    *l_ret = s_cli_cmd_exec_ex(l_arg->jobj, l_arg->restricted);   /* consumes l_arg->jobj */
+    char    *l_ret = s_cli_cmd_exec_ex(l_arg->jobj, l_arg->restricted, l_arg->local_caller);   /* consumes l_arg->jobj */
     l_arg->jobj = NULL;
     s_cli_cmd_current_client_uuid = 0;
     unsigned l_retry_after = s_cli_reply_unavailable_retry_after;
@@ -1796,7 +1900,7 @@ static void *s_cli_cmd_exec(void *a_arg) {
     return NULL;
 }
 
-static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
+static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted, bool a_local_caller)
 {
     // Any leftover state from a previous command on this executor thread
     DAP_DEL_Z(s_cli_reply_raw_json);
@@ -1879,6 +1983,8 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
         }
         // Call the command function
         if(l_cmd &&  l_argv && l_cmd->func) {
+            bool l_prev_caller_local = s_cli_cmd_caller_local;
+            s_cli_cmd_caller_local = a_local_caller;
             if (json_commands(cmd_name)) {
                 res = l_cmd->func(l_argc, l_argv, (void *)&l_json_arr_reply, request->version);
             } else if (l_cmd->arg_func) {
@@ -1886,6 +1992,7 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
             } else {
                 res = l_cmd->func(l_argc, l_argv, (void *)&str_reply, request->version);
             }
+            s_cli_cmd_caller_local = l_prev_caller_local;
         } else if (l_cmd) {
             log_it(L_WARNING,"NULL arguments for input for command \"%s\"", str_cmd);
             dap_json_rpc_error_add(l_json_arr_reply, -1, "NULL arguments for input for command \"%s\"", str_cmd);
@@ -1976,18 +2083,24 @@ static char *s_cli_cmd_exec_ex(json_object *a_jobj, bool a_restricted)
     return response_string ? response_string : dap_strdup("Error");
 }
 
-char *dap_cli_cmd_exec_json(json_object *a_jobj)
+char *dap_cli_cmd_exec_json_ex(json_object *a_jobj, bool a_local_caller)
 {
     // Executor for entry points that parse the body once (plain RPC service, signed /exec_cmd
     // after decode): the tree is consumed here. Unrestricted - the caller did its own access
-    // control, like the signed path's signature check.
+    // control, like the signed path's signature check. a_local_caller only carries the caller
+    // classification to command handlers for local-only administrative defaults.
     if (!a_jobj)
         return NULL;
-    char *l_ret = s_cli_cmd_exec_ex(a_jobj, false);
+    char *l_ret = s_cli_cmd_exec_ex(a_jobj, false, a_local_caller);
     // No HTTP status to carry it on this path (the JSON body already tells
     // the caller); don't let it leak into the next command on this thread.
     s_cli_reply_unavailable_retry_after = 0;
     return l_ret;
+}
+
+char *dap_cli_cmd_exec_json(json_object *a_jobj)
+{
+    return dap_cli_cmd_exec_json_ex(a_jobj, true);
 }
 
 DAP_INLINE char *dap_cli_cmd_exec(char *a_req_str)

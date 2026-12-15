@@ -119,6 +119,15 @@ bool dap_cli_server_ready_check(char *a_reason, size_t a_reason_size);
 // unix sockets are not loopback either (the CLI trusts them separately, by address family).
 bool dap_cli_server_addr_is_loopback(const struct sockaddr_storage *a_addr);
 
+// Whether an HTTP request is a local operator call. The TCP peer must be loopback and any
+// X-Forwarded-For / X-Real-IP headers present must contain only loopback addresses: a reverse
+// proxy on the same host connects from 127.0.0.1, but its client is the address in those
+// headers, so proxied external traffic must not inherit the loopback trust (even when the peer
+// is listed in trusted_proxies, which only controls the rate-limit key). A missing header on a
+// loopback peer stays local (direct tooling). Non-loopback peers are always remote.
+bool dap_cli_server_request_is_local(const struct sockaddr_storage *a_peer,
+                                     const char *a_xff, const char *a_x_real_ip);
+
 // JSON array of the registered commands, for entry points that publish the command set to their
 // own clients: each element is {"name", "doc", "public"}. a_allowed_cmds (NULL-terminated) is the
 // set considered public - the same list the RPC service enforces; with a_all_public every command
@@ -210,7 +219,19 @@ char *dap_cli_cmd_exec(char *a_req_str);
 // The same executor for a caller that has already parsed the request body: no second
 // json_tokener pass. Takes ownership of a_jobj (frees it on every exit path). Unrestricted -
 // the caller did its own access control (the CLI port's restricted variant is internal).
+// The plain wrapper is for trusted local/operator contexts; entry points that accept remote
+// requests must call dap_cli_cmd_exec_json_ex() with a_local_caller=false so command handlers
+// can keep administrative operations (e.g. chain cache drop/rebuild) disabled for remote
+// callers by default.
 char *dap_cli_cmd_exec_json(json_object *a_jobj);
+char *dap_cli_cmd_exec_json_ex(json_object *a_jobj, bool a_local_caller);
+
+// Context of the command currently running on this thread. True for the local CLI, direct
+// in-process calls and explicitly authorized operator paths; false for a remote HTTP/RPC
+// request (including one arriving through a local reverse proxy). Outside command execution
+// the default is true. A command handler uses this to choose the default policy for
+// administrative operations: enabled for the local CLI, opt-in for remote callers.
+bool dap_cli_server_cmd_caller_is_local(void);
 
 // Backpressure classification from an already-parsed request body: same inflight/heavy decision
 // as the raw-string variant, minus the second json_tokener pass. Does not take ownership.

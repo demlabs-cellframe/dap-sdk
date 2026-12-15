@@ -51,8 +51,10 @@ void dap_json_rpc_deinit();
  *   enable=true                 start the service (default: off)
  *   listen-address=[0.0.0.0:12400]
  *   allowed_cmd_control=true    true  - only the commands in allowed_cmd are callable from
- *                                        non-loopback addresses, everything is callable from
- *                                        loopback (127.0.0.1 / ::1, default)
+ *                                        remote addresses; direct loopback (127.0.0.1 / ::1)
+ *                                        gets everything, while a local reverse proxy
+ *                                        forwarding X-Forwarded-For/X-Real-IP is classified
+ *                                        by the forwarded client and is remote (default)
  *                               false - the whole command set is callable by anyone (open
  *                                        endpoint, expose only behind your own gatekeeper)
  *   allowed_cmd=[net,version]   the public command list
