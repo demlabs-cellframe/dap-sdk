@@ -67,6 +67,7 @@ typedef struct dap_link {
     struct {
         dap_link_state_t state;
         uint32_t attempts_count;
+        uint32_t fail_streak;   // consecutive failed attempts; resets on connect
         dap_client_t *client;
         dap_list_t *associated_nets;
         dap_time_t start_after;
@@ -111,6 +112,7 @@ void dap_link_manager_set_net_condition(uint64_t a_net_id, bool a_new_condition)
 bool dap_link_manager_get_net_condition(uint64_t a_net_id);
 size_t dap_link_manager_links_count(uint64_t a_net_id);
 size_t dap_link_manager_established_uplinks_count(uint64_t a_net_id);
+size_t dap_link_manager_established_links_count(uint64_t a_net_id);
 size_t dap_link_manager_required_links_count(uint64_t a_net_id);
 size_t dap_link_manager_needed_links_count(uint64_t a_net_id);
 void dap_link_manager_set_condition(bool a_new_condition);
