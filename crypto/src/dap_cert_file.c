@@ -37,6 +37,24 @@
 
 #define LOG_TAG "dap_cert_file"
 
+// Certificate header written by older 32-bit builds where time_t was 4 bytes.
+// Keep parsing it: shipped cert files use the 49-byte layout, while files
+// created by an old armhf node (for example var/lib/ca/node-addr.dcert) are
+// 45 bytes and must remain loadable.
+typedef struct dap_cert_file_hdr_legacy32 {
+    uint64_t sign;
+    int version;
+    uint8_t type;
+    dap_sign_type_t sign_type;
+    uint64_t data_size;
+    uint64_t data_pvt_size;
+    uint64_t metadata_size;
+    uint32_t ts_last_used;
+} DAP_ALIGN_PACKED dap_cert_file_hdr_legacy32_t;
+
+_Static_assert(sizeof(dap_cert_file_hdr_t) == 49,
+               "cert file header serialized layout must stay 49 bytes");
+
 static const char s_key_inheritor[] = "inheritor";
 
 /**
@@ -300,7 +318,7 @@ uint8_t* dap_cert_mem_save(dap_cert_t * a_cert, uint32_t *a_cert_size_out)
         .type = l_priv_key_data ? dap_cert_FILE_TYPE_PRIVATE : dap_cert_FILE_TYPE_PUBLIC,
         .sign_type = dap_sign_type_from_key_type( l_key->type ),
         .data_size = l_pub_key_data_size, .data_pvt_size = l_priv_key_data_size, .metadata_size = l_metadata_size,
-        .ts_last_used = l_key->last_used_timestamp
+        .ts_last_used = (uint64_t)l_key->last_used_timestamp
     };
     uint8_t *l_data = DAP_VA_SERIALIZE_NEW(l_total_size, &l_hdr, (uint64_t)sizeof(l_hdr), a_cert->name, (uint64_t)sizeof(a_cert->name),
                                            l_pub_key_data, (uint64_t)l_pub_key_data_size, l_priv_key_data, (uint64_t)l_priv_key_data_size,
@@ -364,23 +382,40 @@ dap_cert_t* dap_cert_mem_load(const void *a_data, size_t a_data_size)
     dap_return_val_if_fail_err(a_data_size > sizeof(dap_cert_file_hdr_t), NULL, "Inconsistent cert data");
     dap_cert_t *l_ret = NULL;
     const uint8_t *l_data = (const uint8_t*)a_data;
-    dap_cert_file_hdr_t l_hdr = *(dap_cert_file_hdr_t*)l_data;
-    l_data += sizeof(l_hdr);
+    dap_cert_file_hdr_t l_hdr;
+    memcpy(&l_hdr, l_data, sizeof(l_hdr));
+    size_t l_hdr_size = sizeof(l_hdr);
     if ( l_hdr.sign != dap_cert_FILE_HDR_SIGN )
         return log_it(L_ERROR, "Wrong cert signature, corrupted header!"), NULL;
     else if ( l_hdr.version < 1 )
         return log_it(L_ERROR, "Unrecognizable certificate version, corrupted file or your software is deprecated"), NULL;
-    debug_if( dap_enc_debug_more(), L_DEBUG,"sizeof(l_hdr)=%zu "
+    size_t l_size_req = l_hdr_size + DAP_CERT_ITEM_NAME_MAX + l_hdr.data_size + l_hdr.data_pvt_size + l_hdr.metadata_size;
+
+    if ( l_size_req > a_data_size ) {
+        // Older 32-bit builds serialized the header with a 4-byte time_t.
+        // The prefix through metadata_size has the same offsets; only the
+        // trailing timestamp / header size differs.
+        dap_cert_file_hdr_legacy32_t l_legacy;
+        memcpy(&l_legacy, l_data, sizeof(l_legacy));
+        size_t l_legacy_req = sizeof(l_legacy) + DAP_CERT_ITEM_NAME_MAX +
+                l_legacy.data_size + l_legacy.data_pvt_size + l_legacy.metadata_size;
+        if ( l_legacy_req > a_data_size )
+            return log_it(L_ERROR, "Cert data size exeeds file size, %zu > %zu", l_size_req, a_data_size), NULL;
+        l_hdr.data_size = l_legacy.data_size;
+        l_hdr.data_pvt_size = l_legacy.data_pvt_size;
+        l_hdr.metadata_size = l_legacy.metadata_size;
+        l_hdr.ts_last_used = l_legacy.ts_last_used;
+        l_hdr_size = sizeof(l_legacy);
+        l_size_req = l_legacy_req;
+    }
+    l_data += l_hdr_size;
+    debug_if( dap_enc_debug_more(), L_DEBUG,"hdr_size=%zu "
                                             "l_hdr.data_pvt_size=%"DAP_UINT64_FORMAT_U" "
                                             "l_hdr.data_size=%"DAP_UINT64_FORMAT_U" "
                                             "l_hdr.metadata_size=%"DAP_UINT64_FORMAT_U" "
                                             "a_data_size=%zu ",
-                                            sizeof(l_hdr), l_hdr.data_pvt_size, l_hdr.data_size,
+                                            l_hdr_size, l_hdr.data_pvt_size, l_hdr.data_size,
                                             l_hdr.metadata_size, a_data_size );
-    size_t l_size_req = sizeof(l_hdr) + DAP_CERT_ITEM_NAME_MAX + l_hdr.data_size + l_hdr.data_pvt_size + l_hdr.metadata_size;
-
-    if ( l_size_req > a_data_size )
-        return log_it(L_ERROR, "Cert data size exeeds file size, %zu > %zu", l_size_req, a_data_size), NULL;
 
     char l_name[DAP_CERT_ITEM_NAME_MAX];
     dap_strncpy(l_name, (const char*)l_data, DAP_CERT_ITEM_NAME_MAX - 1);
@@ -391,7 +426,7 @@ dap_cert_t* dap_cert_mem_load(const void *a_data, size_t a_data_size)
         return log_it(L_ERROR, "Can't init new key with sign type %s",
                                dap_sign_type_to_str(l_hdr.sign_type)),
             dap_cert_delete(l_ret), NULL;
-    l_ret->enc_key->last_used_timestamp = l_hdr.ts_last_used;
+    l_ret->enc_key->last_used_timestamp = (time_t)l_hdr.ts_last_used;
     
     if ( l_hdr.data_size ) {
         dap_enc_key_deserialize_pub_key(l_ret->enc_key, l_data, l_hdr.data_size);
