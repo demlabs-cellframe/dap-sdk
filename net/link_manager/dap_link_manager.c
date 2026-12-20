@@ -54,6 +54,7 @@ static const char *s_init_error = "Link manager not inited";
 static uint32_t s_timer_update_states = 5000;
 static uint32_t s_max_attempts_num = 1;
 static uint32_t s_reconnect_delay = 20; // sec
+static uint32_t s_reconnect_delay_max = 300; // sec: cap for exponential reconnect backoff
 static dap_link_manager_t *s_link_manager = NULL;
 static dap_proc_thread_t *s_query_thread = NULL;
 static char s_active_channels[256] = {0};
@@ -91,29 +92,31 @@ DAP_STATIC_INLINE dap_managed_net_t *s_find_net_by_id(uint64_t a_net_id)
     dap_list_t *l_item = s_find_net_item_by_id(a_net_id);
     if (l_item)
         return (dap_managed_net_t *)l_item->data;
-    log_it(L_ERROR, "Net ID 0x%016" DAP_UINT64_FORMAT_x " is not registered", a_net_id);
+    debug_if(s_debug_more, L_DEBUG, "Net ID 0x%016" DAP_UINT64_FORMAT_x " is not registered yet", a_net_id);
     return NULL;
 }
 
-static size_t s_net_uplinks_count(dap_managed_net_t *a_net, bool a_include_pending)
+// Count links of a net in both directions: a downlink is a full bidirectional
+// stream just like an uplink, so it satisfies links_required too. Counting
+// only uplinks made nodes whose connections were initiated by peers ask the
+// balancer again and again even though they were fully connected.
+static size_t s_net_links_count(dap_managed_net_t *a_net, bool a_include_pending)
 {
     dap_cluster_t *l_primary_cluster = (dap_cluster_t *)a_net->link_clusters->data;
-    size_t l_links_count = 0;
+    size_t l_links_count = dap_cluster_members_count(l_primary_cluster);
+    if (!a_include_pending)
+        return l_links_count;
     pthread_rwlock_rdlock(&s_link_manager->links_lock);
     dap_link_t *l_link = NULL, *l_tmp = NULL;
     HASH_ITER(hh, s_link_manager->links, l_link, l_tmp) {
-        if (l_link->is_uplink && dap_cluster_member_find_unsafe(l_primary_cluster, &l_link->addr)) {
-            ++l_links_count;
-            continue;
-        }
-        if (!a_include_pending || !l_link->uplink.client)
+        if (!l_link->is_uplink || !l_link->uplink.client ||
+                dap_cluster_member_find_unsafe(l_primary_cluster, &l_link->addr))
             continue;
         for (dap_list_t *it = l_link->uplink.associated_nets; it; it = it->next) {
-            if (it->data != a_net)
-                continue;
-            if (!dap_cluster_member_find_unsafe(l_primary_cluster, &l_link->addr))
+            if (it->data == a_net) {
                 ++l_links_count;
-            break;
+                break;
+            }
         }
     }
     pthread_rwlock_unlock(&s_link_manager->links_lock);
@@ -135,6 +138,32 @@ size_t dap_link_manager_established_uplinks_count(uint64_t a_net_id)
             ++l_links_count;
             continue;
         }
+        for (dap_list_t *it = l_link->uplink.associated_nets; it; it = it->next) {
+            if (it->data == l_net) {
+                ++l_links_count;
+                break;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&s_link_manager->links_lock);
+    return l_links_count;
+}
+
+size_t dap_link_manager_established_links_count(uint64_t a_net_id)
+{
+    dap_managed_net_t *l_net = s_find_net_by_id(a_net_id);
+    dap_return_val_if_pass(!l_net, 0);
+    dap_cluster_t *l_primary_cluster = (dap_cluster_t *)l_net->link_clusters->data;
+    size_t l_links_count = 0;
+    pthread_rwlock_rdlock(&s_link_manager->links_lock);
+    dap_link_t *l_link = NULL, *l_tmp = NULL;
+    HASH_ITER(hh, s_link_manager->links, l_link, l_tmp) {
+        if (dap_cluster_member_find_unsafe(l_primary_cluster, &l_link->addr)) {
+            ++l_links_count;   // accounted live link (uplink or downlink)
+            continue;
+        }
+        if (!l_link->is_uplink || l_link->uplink.state != LINK_STATE_ESTABLISHED)
+            continue;
         for (dap_list_t *it = l_link->uplink.associated_nets; it; it = it->next) {
             if (it->data == l_net) {
                 ++l_links_count;
@@ -258,6 +287,9 @@ int dap_link_manager_init(const dap_link_manager_callbacks_t *a_callbacks)
     s_timer_update_states = dap_config_get_item_uint32_default(g_config, "link_manager", "timer_update_states", s_timer_update_states);
     s_max_attempts_num = dap_config_get_item_uint32_default(g_config, "link_manager", "max_attempts_num", s_max_attempts_num);
     s_reconnect_delay = dap_config_get_item_uint32_default(g_config, "link_manager", "reconnect_delay", s_reconnect_delay);
+    s_reconnect_delay_max = dap_config_get_item_uint32_default(g_config, "link_manager", "reconnect_delay_max", s_reconnect_delay_max);
+    if (s_reconnect_delay_max < s_reconnect_delay)
+        s_reconnect_delay_max = s_reconnect_delay;
     s_debug_more = dap_config_get_item_bool_default(g_config,"link_manager","debug_more", s_debug_more);
     if (!(s_query_thread = dap_proc_thread_get_auto())) {
         log_it(L_ERROR, "Can't choose query thread on link manager");
@@ -372,7 +404,7 @@ size_t dap_link_manager_needed_links_count(uint64_t a_net_id)
     dap_managed_net_t *l_net = s_find_net_by_id(a_net_id);
     dap_return_val_if_pass(!l_net, 0);
 // func work
-    size_t l_links_count = s_net_uplinks_count(l_net, true);
+    size_t l_links_count = s_net_links_count(l_net, true);
     return l_links_count < l_net->min_links_num ? l_net->min_links_num - l_links_count : 0;
 }
 
@@ -619,6 +651,7 @@ void s_client_connected_callback(dap_client_t *a_client, void *a_arg)
                 NODE_ADDR_FP_ARGS_S(l_link->uplink.client->link_info.node_addr),
                 l_link->uplink.client->link_info.uplink_addr, l_link->uplink.client->link_info.uplink_port);
         l_link->uplink.attempts_count = 0;
+        l_link->uplink.fail_streak = 0;
         l_link->uplink.state = LINK_STATE_ESTABLISHED;
         l_link->uplink.es_uuid = DAP_CLIENT_PVT(a_client)->stream_es->uuid;
     } else
@@ -626,11 +659,27 @@ void s_client_connected_callback(dap_client_t *a_client, void *a_arg)
     pthread_rwlock_unlock(&s_link_manager->links_lock);
 }
 
+static void s_link_schedule_reconnect(dap_link_t *a_link)
+{
+    uint32_t l_base = a_link->link_manager->reconnect_delay;
+    uint32_t l_shift = a_link->uplink.fail_streak > 5 ? 5 : a_link->uplink.fail_streak;
+    uint64_t l_delay = (uint64_t)l_base << l_shift;
+    if (l_delay > s_reconnect_delay_max)
+        l_delay = s_reconnect_delay_max;
+    if (l_delay < l_base)
+        l_delay = l_base;
+    if (a_link->uplink.fail_streak < UINT32_MAX)
+        ++a_link->uplink.fail_streak;
+    a_link->uplink.start_after = dap_time_now() + (dap_time_t)l_delay;
+    debug_if(s_debug_more, L_DEBUG, "Link " NODE_ADDR_FP_STR " reconnect backoff %llus (failures %u)",
+             NODE_ADDR_FP_ARGS_S(a_link->addr), (unsigned long long)l_delay, a_link->uplink.fail_streak);
+}
+
 void s_link_drop(dap_link_t *a_link, bool a_disconnected)
 {
     if (a_disconnected) {
         a_link->uplink.state = LINK_STATE_DISCONNECTED;
-        a_link->uplink.start_after = dap_time_now() + a_link->link_manager->reconnect_delay;
+        s_link_schedule_reconnect(a_link);
         if (++a_link->uplink.attempts_count < a_link->link_manager->max_attempts_num) {
             dap_client_go_stage(a_link->uplink.client, STAGE_BEGIN, NULL);
             return;
@@ -869,7 +918,7 @@ void s_links_request(dap_link_manager_t *a_link_manager)
     DL_FOREACH(a_link_manager->nets, l_item) {
         dap_managed_net_t *l_net = (dap_managed_net_t *)l_item->data;
         if (l_net->active ) {
-            l_net->uplinks = s_net_uplinks_count(l_net, true);
+            l_net->uplinks = s_net_links_count(l_net, true);
             if (a_link_manager->callbacks.link_request && l_net->uplinks < l_net->min_links_num)
                     a_link_manager->callbacks.link_request(l_net->id);
         }
@@ -1286,7 +1335,7 @@ static bool s_link_accounting_callback(void *a_arg)
         if (l_link->link_manager->callbacks.link_count_changed){
             l_link->link_manager->callbacks.link_count_changed();
         }
-        l_link->uplink.start_after = dap_time_now() + l_link->link_manager->reconnect_delay;
+        s_link_schedule_reconnect(l_link);
         if (l_link->link_manager->callbacks.disconnected) {
             bool l_is_permanent_link = l_link->link_manager->callbacks.disconnected(
                         l_link, l_net->id, dap_cluster_members_count((dap_cluster_t *)l_net->link_clusters->data));

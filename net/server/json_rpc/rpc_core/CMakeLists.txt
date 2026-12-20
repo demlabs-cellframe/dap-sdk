@@ -17,7 +17,7 @@ add_library(${PROJECT_NAME} STATIC ${JSON_RPC_CORE_HEADERS} ${JSON_RPC_CORE_SRCS
 target_include_directories(${PROJECT_NAME} INTERFACE . include/)
 target_include_directories(${PROJECT_NAME} PUBLIC include)
 
-target_link_libraries(${PROJECT_NAME} dap_core dap_json-c dap_client dap_cli_server)
+target_link_libraries(${PROJECT_NAME} dap_core dap_crypto dap_json-c dap_client dap_cli_server)
 
 if(INSTALL_DAP_SDK)
 set_target_properties(${PROJECT_NAME} PROPERTIES PUBLIC_HEADER "${JSON_RPC_CORE_HEADERS}")

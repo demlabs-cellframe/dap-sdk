@@ -126,18 +126,22 @@ static void s_rpc_service_reply_error(dap_http_simple_t *a_http_simple,
     }
 }
 
-// The end client's address as reported by the reverse proxy in front of this node.
-// X-Forwarded-For carries the chain ("client, proxy1, proxy2"), X-Real-IP a single
-// address; the rate limiter takes the leftmost entry of whichever is present and
-// only when the peer itself is listed in trusted_proxies.
+// A request header used by reverse proxies to report the end client. X-Forwarded-For carries
+// the chain ("client, proxy1, proxy2"), X-Real-IP a single address.
+static const char *s_rpc_client_header(dap_http_simple_t *a_http_simple, const char *a_name)
+{
+    if (!a_http_simple || !a_http_simple->http_client || !a_name)
+        return NULL;
+    dap_http_header_t *l_hdr = dap_http_header_find(a_http_simple->http_client->in_headers, a_name);
+    return l_hdr ? l_hdr->value : NULL;
+}
+
+// The address the rate limiter uses: X-Forwarded-For when present, otherwise X-Real-IP; only
+// believed when the peer is listed in trusted_proxies.
 static const char *s_rpc_client_addr_header(dap_http_simple_t *a_http_simple)
 {
-    if (!a_http_simple || !a_http_simple->http_client)
-        return NULL;
-    dap_http_header_t *l_hdr = dap_http_header_find(a_http_simple->http_client->in_headers, "X-Forwarded-For");
-    if (!l_hdr)
-        l_hdr = dap_http_header_find(a_http_simple->http_client->in_headers, "X-Real-IP");
-    return l_hdr ? l_hdr->value : NULL;
+    const char *l_val = s_rpc_client_header(a_http_simple, "X-Forwarded-For");
+    return l_val ? l_val : s_rpc_client_header(a_http_simple, "X-Real-IP");
 }
 
 void dap_json_rpc_http_plain_proc(dap_http_simple_t *a_http_simple, void *a_arg)
@@ -192,20 +196,25 @@ void dap_json_rpc_http_plain_proc(dap_http_simple_t *a_http_simple, void *a_arg)
         return;
     }
 
-    // Access control for the plain endpoint: a non-loopback caller may only run the commands the
-    // configuration made public. Loopback tooling keeps the full command set, exactly like the
-    // CLI port. With allowed_cmd_control=false the whole set is public - an explicit opt-in.
-    bool l_loopback = dap_cli_server_addr_is_loopback(
+    // Access control for the plain endpoint: a remote caller may only run the commands the
+    // configuration made public. Direct loopback tooling keeps the full command set, exactly
+    // like the CLI port, but a local reverse proxy forwarding an external client is remote
+    // (X-Forwarded-For / X-Real-IP carry the client address). With allowed_cmd_control=false
+    // the whole method set is public - an explicit opt-in.
+    const struct sockaddr_storage *l_peer =
             a_http_simple->http_client && a_http_simple->http_client->esocket
-                ? &a_http_simple->http_client->esocket->addr_storage : NULL);
-    if (!l_loopback && s_rpc_service_restricted) {
+                ? &a_http_simple->http_client->esocket->addr_storage : NULL;
+    bool l_local = dap_cli_server_request_is_local(l_peer,
+            s_rpc_client_header(a_http_simple, "X-Forwarded-For"),
+            s_rpc_client_header(a_http_simple, "X-Real-IP"));
+    if (!l_local && s_rpc_service_restricted) {
         json_object *l_jobj_method = NULL;
         const char *l_method = json_object_object_get_ex(l_req, "method", &l_jobj_method) &&
                                json_object_is_type(l_jobj_method, json_type_string)
                                    ? json_object_get_string(l_jobj_method) : NULL;
         if (!dap_json_rpc_method_is_public(l_method, s_rpc_allowed_cmds)) {
             log_it(l_method ? L_WARNING : L_ERROR,
-                   "HTTP RPC: refused %s for a non-loopback caller",
+                   "HTTP RPC: refused %s for a remote caller",
                    l_method ? l_method : "a request without a method");
             json_object_put(l_req);
             s_rpc_service_reply_error(a_http_simple, l_return_code, Http_Status_Forbidden,
@@ -224,7 +233,7 @@ void dap_json_rpc_http_plain_proc(dap_http_simple_t *a_http_simple, void *a_arg)
                                   "Node is busy, try again later");
         return;
     }
-    char *l_response = dap_cli_cmd_exec_json(l_req);   // consumes l_req
+    char *l_response = dap_cli_cmd_exec_json_ex(l_req, l_local);   // consumes l_req
     dap_cli_server_backpressure_release(l_is_heavy);
     if (!l_response) {
         s_rpc_service_reply_error(a_http_simple, l_return_code, Http_Status_BadRequest,
@@ -317,7 +326,7 @@ int dap_json_rpc_service_init(dap_config_t *a_config)
     while (s_rpc_allowed_cmds && s_rpc_allowed_cmds[l_public_count])
         ++l_public_count;
     log_it(L_NOTICE, "HTTP RPC service started on the [rpc-server] listen-address: %s, %zu public command(s), body limit %zu bytes",
-           s_rpc_service_restricted ? "restricted (loopback = all commands)" : "PUBLIC (all commands)",
+           s_rpc_service_restricted ? "restricted (direct loopback = all commands)" : "PUBLIC (all commands)",
            l_public_count, s_rpc_max_request_size);
     if (!s_rpc_service_restricted)
         log_it(L_WARNING, "HTTP RPC service: allowed_cmd_control=false - every command is callable by anyone");
@@ -395,8 +404,11 @@ void dap_json_rpc_http_proc(dap_http_simple_t *a_http_simple, void *a_arg)
             if (!l_ks_key) {
                 log_it(L_WARNING, "Key with ID %s not found", l_hdr_key_id->value);
                 *return_code = Http_Status_BadRequest;
+                enc_http_delegate_delete(l_dg);
                 return;
             }
+            dap_enc_ks_put(l_ks_key);   // existence check only
+            l_ks_key = NULL;
         }
         char * l_res_str = dap_json_rpc_request_handler(l_dg->request, l_dg->request_size);
         if (l_res_str) {

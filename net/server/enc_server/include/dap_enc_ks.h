@@ -40,19 +40,29 @@ typedef struct dap_enc_ks_key{
     time_t time_created;
     pthread_mutex_t mutex;
     uint8_t *acl_list;
+    uint16_t acl_len;
+    uint32_t refs;      // live borrowers; eviction/delete frees only at zero
+    bool orphaned;      // removed from the store, memory waits for refs to drain
     dap_stream_node_addr_t node_addr;
     UT_hash_handle hh; // makes this structure hashable with UTHASH library
 } dap_enc_ks_key_t;
 
 void dap_enc_ks_deinit();
 
+// Returns a borrowed record with one reference held; release with dap_enc_ks_put().
 dap_enc_ks_key_t * dap_enc_ks_find(const char * v_id);
-dap_enc_key_t * dap_enc_ks_find_http(struct dap_http_client * http);
+void dap_enc_ks_put(dap_enc_ks_key_t *a_key);
+// Returns the key of the keystore record named by the request's KeyID header with
+// one reference held; the record is stored in *a_ks_key_out and must be released
+// with dap_enc_ks_put() when the borrower is done (enc_http_delegate_delete does it).
+dap_enc_key_t * dap_enc_ks_find_http(struct dap_http_client * http, dap_enc_ks_key_t **a_ks_key_out);
 
 dap_enc_ks_key_t * dap_enc_ks_new();
 dap_enc_ks_key_t * dap_enc_ks_add(struct dap_enc_key * key);
 
 bool dap_enc_ks_save_in_storage(dap_enc_ks_key_t* key);
 void dap_enc_ks_delete(const char *id);
+// Free a record created with dap_enc_ks_new() that was not saved in storage.
+void dap_enc_ks_free_unsaved(dap_enc_ks_key_t *a_key);
 
 #endif

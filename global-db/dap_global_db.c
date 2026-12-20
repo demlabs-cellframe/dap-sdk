@@ -2189,57 +2189,26 @@ static void s_check_db_version_callback_get (dap_global_db_instance_t *a_dbi, in
         a_dbi->version = *(uint32_t *)a_value;
 
     if( a_dbi->version < DAP_GLOBAL_DB_VERSION) {
-        log_it(L_NOTICE, "Current GlobalDB version is %u, but %u is required. The current database will be recreated",
+        // The version marker gates the sync protocol, not the on-disk record
+        // layout: every record still stores group/key/value/sign in the same
+        // shape the current driver reads. Recreating the directory here (the
+        // historical behaviour) deleted authoritative groups - the registry,
+        // orders, penalties - just because a node had been offline since an
+        // older release, which is exactly the fleet this has to upgrade. Keep
+        // the data and advance the marker instead; an actual read failure is
+        // reported by the driver/API as it happens, not hidden behind a wipe.
+        log_it(L_NOTICE, "GlobalDB version %u is older than %u; keeping the existing data and "
+               "advancing the marker (the record layout did not change)",
                a_dbi->version, DAP_GLOBAL_DB_VERSION);
-        dap_global_db_driver_deinit();
-        // Database path
-        const char *l_storage_path = a_dbi->storage_path;
-        // Delete database
-        if(dap_file_test(l_storage_path) || dap_dir_test(l_storage_path)) {
-            // Backup filename: backup_global_db_ver.X_DATE_TIME.zip
-            char l_ts_now_str[255];
-            time_t t = time(NULL);
-            strftime(l_ts_now_str, 200, "%y.%m.%d-%H_%M_%S", localtime(&t));
-#ifdef DAP_BUILD_WITH_ZIP
-            char *l_output_file_name = dap_strdup_printf("backup_%s_ver.%d_%s.zip", dap_path_get_basename(l_storage_path), l_gdb_version, now);
-            char *l_output_file_path = dap_build_filename(l_storage_path, "../", l_output_file_name, NULL);
-            // Create backup as ZIP file
-            if(dap_zip_directory(l_storage_path, l_output_file_path)) {
-#else
-            char *l_output_file_name = dap_strdup_printf("backup_%s_ver.%d_%s.tar",
-                                                         dap_path_get_basename(a_dbi->storage_path),
-                                                         a_dbi->version, l_ts_now_str);
-            char *l_output_file_path = dap_build_filename(l_storage_path, "../", l_output_file_name, NULL);
-            // Create backup as TAR file
-            if(dap_tar_directory(l_storage_path, l_output_file_path)) {
-#endif
-                char *l_rm_path = dap_strdup_printf("%s/*", l_storage_path);
-                // Delete database file or directory
-                dap_rm_rf(l_rm_path);
-                DAP_DELETE(l_rm_path);
-            }
-            else {
-                log_it(L_ERROR, "Can't backup GlobalDB version %d", a_dbi->version);
-                res = -2;
-                goto lb_exit;
-            }
-            DAP_DELETE(l_output_file_name);
-            DAP_DELETE(l_output_file_path);
+        a_dbi->version = DAP_GLOBAL_DB_VERSION;
+        if ( (res = dap_global_db_set(DAP_GLOBAL_DB_LOCAL_GENERAL, "gdb_version",
+                                      &a_dbi->version,
+                                      sizeof(uint32_t), false,
+                                      s_check_db_version_callback_set, NULL) ) != 0) {
+            log_it(L_ERROR, "Can't set GlobalDB version, code %d", res);
+            goto lb_exit;
         }
-        // Reinitialize database
-        res = dap_global_db_driver_init(s_dbi->driver_name, s_dbi->storage_path);
-        // Save current db version
-        if(!res) {
-            a_dbi->version = DAP_GLOBAL_DB_VERSION;
-            if ( (res = dap_global_db_set(DAP_GLOBAL_DB_LOCAL_GENERAL, "gdb_version",
-                                          &a_dbi->version,
-                                          sizeof(uint32_t), false,
-                                          s_check_db_version_callback_set, NULL) ) != 0) {
-                log_it(L_NOTICE, "Can't set GlobalDB version, code %d", res);
-                goto lb_exit;
-            }
-            return; // In this case the condition broadcast should happens in s_check_db_version_callback_set()
-        }
+        return; // In this case the condition broadcast should happens in s_check_db_version_callback_set()
     } else if(a_dbi->version > DAP_GLOBAL_DB_VERSION) {
         log_it(L_ERROR, "GlobalDB version %d is newer than supported version %d",
                             a_dbi->version, DAP_GLOBAL_DB_VERSION);
