@@ -412,6 +412,15 @@ dap_config_t *dap_config_open(const char* a_file_path) {
     return l_conf;
 }
 
+int dap_config_load_overlay(dap_config_t *a_config, const char *a_abs_path)
+{
+    if (!a_config || !a_abs_path || !*a_abs_path)
+        return -1;
+    dap_config_t *l_conf = a_config;
+    int l_rc = _dap_config_load(a_abs_path, &l_conf);
+    return l_rc;
+}
+
 dap_config_item_t *dap_config_get_item(dap_config_t *a_config, const char *a_section, const char *a_item_name) {
     if (!a_config || !a_section || !a_item_name)
         return NULL;
